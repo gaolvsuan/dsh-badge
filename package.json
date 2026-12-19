@@ -1,6 +1,6 @@
 {
   "name": "dsh-badge",
-  "version": "0.9.4",
+  "version": "0.10.0",
   "description": "The ChatGPT-style unread badge for DeepSeek Harness, with a tab icon, a Windows taskbar badge, and completion chimes.",
   "type": "module",
   "main": "index.js",
