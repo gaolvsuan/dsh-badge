@@ -1,5 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { runInNewContext } from 'node:vm'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
@@ -795,6 +797,22 @@ test('the focus-clear delay requires the page to remain visible', async (t) => {
   assert.equal(api.getCount(), 0)
 })
 
+test('focus only acknowledges turns already finished when focus returned', async (t) => {
+  const { env, mod } = await loadClient()
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const sessions = createSessions()
+  mod.apply(makeCtx(sessions), { minTurnDurationMs: 0 })
+  const api = env.window.__DSH_BADGE__
+  api.setCount(3)
+  env.window.dispatchEvent(new Event('focus'))
+  t.mock.timers.tick(1100)
+  sessions.update('session-a', { running: true })
+  sessions.update('session-a', { running: false })
+  t.mock.timers.tick(100)
+  assert.equal(api.getCount(), 1)
+  assert.equal(env.document.title, '(1) DeepSeek Harness')
+})
+
 test('a title the app owns keeps its own count', async () => {
   const { env, mod } = await loadClient()
   const sessions = createSessions()
@@ -831,18 +849,20 @@ test('the unread prefix follows a title update by the app', async (t) => {
   assert.equal(env.document.title, '下一条会话')
 })
 
+class RunningAudioContext {
+  state = 'running'
+  currentTime = 0
+  createOscillator() {
+    return { frequency: {}, connect() {}, start() {}, stop() {} }
+  }
+  createGain() {
+    return { gain: { setValueAtTime() {}, exponentialRampToValueAtTime() {} }, connect() {} }
+  }
+}
+
 test('a failed turn can play the error chime and counts once', async () => {
   const { env, mod } = await loadClient()
-  env.window.AudioContext = class {
-    state = 'running'
-    currentTime = 0
-    createOscillator() {
-      return { frequency: {}, connect() {}, start() {}, stop() {} }
-    }
-    createGain() {
-      return { gain: { setValueAtTime() {}, exponentialRampToValueAtTime() {} }, connect() {} }
-    }
-  }
+  env.window.AudioContext = RunningAudioContext
   const sessions = createSessions()
   const errorListeners = []
   const remote = {
@@ -1129,4 +1149,126 @@ test('a completion burst counts every turn and paints and sounds once', async ()
   assert.equal(env.window.__DSH_BADGE__.getCount(), 2000)
   assert.equal(env.faviconWrites.length, 1)
   assert.equal(env.chimes.length, 1)
+})
+
+// Each browser tab has a separate JS realm. Only origin storage and Web Locks
+// are shared, and each page may receive the same Host snapshot at a different time.
+function tabGroup() {
+  const source = readFileSync(clientPath, 'utf8')
+  const storage = createEnv().window.localStorage
+  let queue = Promise.resolve()
+  const locks = {
+    request(name, run) {
+      queue = queue.then(() => run({ name }))
+      return queue
+    },
+  }
+  function open(options = {}) {
+    const env = createEnv()
+    env.window.localStorage = storage
+    env.window.navigator = { locks: options.locks === undefined ? locks : options.locks }
+    if (options.audioContext) env.window.AudioContext = options.audioContext
+    if (options.audio) env.Audio = options.audio
+    runInNewContext(source, { ...env, setTimeout, clearTimeout, console })
+    const sessions = createSessions()
+    sessions.update('session-team', { parentId: undefined, origin: 'user' })
+    const ctx = makeCtx(sessions)
+    const mod = env.window.__dshModule.factory()
+    mod.apply(ctx, { minTurnDurationMs: 0, soundUrl: options.audioContext ? '' : 'tone.ogg' })
+    return {
+      ...env, api: env.window.__DSH_BADGE__, dispose: ctx.dispose,
+      complete(updatedAt, id = 'session-a') {
+        sessions.update(id, { running: true, updatedAt })
+        sessions.update(id, { running: false })
+      },
+    }
+  }
+  return { open, storage, settle: () => queue }
+}
+
+test('two tabs count every turn but play one chime, even with reversed arrival order', async () => {
+  const group = tabGroup()
+  const a = group.open()
+  const b = group.open()
+  a.complete(100)
+  b.complete(100)
+  await group.settle()
+  assert.equal(a.chimes.length + b.chimes.length, 1)
+  b.complete(101)
+  a.complete(101)
+  await group.settle()
+  assert.equal(a.chimes.length + b.chimes.length, 2)
+  assert.deepEqual([a.api.getCount(), b.api.getCount()], [2, 2])
+  a.api.sound()
+  b.api.sound()
+  assert.equal(a.chimes.length + b.chimes.length, 4, 'previews remain independent')
+})
+
+test('a disposed page cannot claim a queued chime and a mute cancels pending work', async () => {
+  const group = tabGroup()
+  const a = group.open()
+  const b = group.open()
+  a.complete(20)
+  b.complete(20)
+  a.dispose()
+  await group.settle()
+  assert.deepEqual([a.chimes.length, b.chimes.length], [0, 1])
+  b.complete(21)
+  group.storage.setItem('dsh-badge:mute-until', Date.now() + 60000)
+  await group.settle()
+  assert.equal(b.chimes.length, 1)
+  assert.equal(b.api.getCount(), 2)
+})
+
+test('the default Web Audio chime is shared per session even at the same timestamp', async () => {
+  const group = tabGroup()
+  const a = group.open({ audioContext: RunningAudioContext })
+  const b = group.open({ audioContext: RunningAudioContext })
+  a.complete(5)
+  b.complete(5)
+  await group.settle()
+  assert.equal(a.api.lastChime().kind, 'done')
+  assert.equal(b.api.lastChime(), undefined)
+  b.complete(5, 'session-team')
+  a.complete(5, 'session-team')
+  await group.settle()
+  assert.equal(b.api.lastChime().kind, 'done')
+  assert.doesNotMatch(group.storage.getItem('dsh-badge:recent-chimes'), /session-|主会话/)
+})
+
+test('a custom sound blocked by autoplay can still be played by a peer', async () => {
+  const group = tabGroup()
+  const a = group.open({ audio: class { play() { return Promise.reject(new Error('blocked')) } } })
+  const b = group.open()
+  a.complete(10)
+  b.complete(10)
+  await group.settle()
+  assert.equal(b.chimes.length, 1)
+  assert.equal(a.api.getCount(), 1)
+})
+
+test('invalid or inaccessible storage does not silence local chimes', async () => {
+  const group = tabGroup()
+  group.storage.setItem('dsh-badge:recent-chimes', 'bad JSON')
+  group.storage.setItem('dsh-badge:mute-until', 'Infinity')
+  const page = group.open()
+  page.complete(10)
+  await group.settle()
+  Object.defineProperty(page.window, 'localStorage', { get() { throw new Error('blocked') } })
+  page.complete(11)
+  await group.settle()
+  assert.equal(page.chimes.length, 2)
+  assert.equal(page.api.getCount(), 2)
+})
+
+test('without Web Locks successive turns still sound once per turn across pages', () => {
+  const group = tabGroup()
+  const a = group.open({ locks: null })
+  const b = group.open({ locks: null })
+  for (const version of [undefined, undefined, 33, 33]) {
+    a.complete(version)
+    b.complete(version)
+  }
+  assert.equal(a.chimes.length + b.chimes.length, 4)
+  assert.equal(b.api.getCount(), 4)
 })

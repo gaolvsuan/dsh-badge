@@ -37,6 +37,9 @@ window.__ModuleLoader__.load({
     var ASKING_REFRESH_MS = 15000
     var askingSource = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2)
     var MUTE_KEY = 'dsh-badge:mute-until'
+    var CHIMES_KEY = 'dsh-badge:recent-chimes'
+    var CHIME_WINDOW_MS = 15000
+    var MAX_CHIMES = 4096
     var MAX_MUTE_MINUTES = 1440
     var muteUntil = 0
     var muteTimer = null
@@ -358,7 +361,8 @@ window.__ModuleLoader__.load({
 
     function readMuteDeadline() {
       try {
-        return Number(window.localStorage.getItem(MUTE_KEY))
+        var deadline = Number(window.localStorage.getItem(MUTE_KEY))
+        return Number.isSafeInteger(deadline) && deadline <= 8.64e15 && deadline > 0 ? deadline : 0
       } catch (error) {
         return muteUntil
       }
@@ -481,29 +485,106 @@ window.__ModuleLoader__.load({
       tone(ac, 1174.66, now + 0.1, 0.34, 'sine', vol)
     }
 
-    function playSound(kind, override) {
+    // A session's updatedAt is the Host's last prompt time. Some deployments
+    // reuse that value, so number consecutive completions with the same stamp.
+    // Never put a session id, title or prompt in shared browser storage.
+    function chimeKey(id, stamp, ordinal) {
+      var text = JSON.stringify([id, stamp, ordinal])
+      var hash = 2166136261
+      for (var i = 0; i < text.length; i++) hash = Math.imul(hash ^ text.charCodeAt(i), 16777619)
+      return hash >>> 0
+    }
+
+    // Coordinate the sound only. Every tab still updates its own unread count.
+    // One lock per snapshot lets tabs receive the same turns in different batches.
+    function playOnce(batch, play) {
+      if (!batch) return play() // Local preview, not a session completion.
+      var activation = state.activation
+      var revision = muteRevision
+      var entered = false
+
+      function attempt(locked) {
+        if (entered) return
+        entered = true
+        var now = Date.now()
+        if (state.activation !== activation || !state.cfg.sound || revision !== muteRevision
+          || muteUntil > now || readMuteDeadline() > now || now - batch.at > CHIME_WINDOW_MS) return
+
+        var recent = new Map()
+        try {
+          var saved = JSON.parse(window.localStorage.getItem(CHIMES_KEY))
+          if (Array.isArray(saved)) {
+            for (var entry of saved.slice(-MAX_CHIMES)) {
+              if (Array.isArray(entry) && Number.isInteger(entry[0]) && Number.isFinite(entry[1]) &&
+                entry[1] <= now && now - entry[1] < CHIME_WINDOW_MS) recent.set(entry[0], entry[1])
+            }
+          }
+        } catch (error) {
+          // Storage disabled or damaged: keep local notifications working.
+        }
+        var fresh = batch.keys.filter(function (key) { return !recent.has(key) })
+        if (!fresh.length) return
+        function remember() {
+          for (var key of fresh) recent.set(key, now)
+          try {
+            window.localStorage.setItem(CHIMES_KEY, JSON.stringify(Array.from(recent).slice(-MAX_CHIMES)))
+          } catch (error) {
+            // This page cannot share its receipt.
+          }
+        }
+        var started = play()
+        if (locked && started && typeof started.then === 'function') {
+          // A tab denied autoplay must let a peer try. Bound the wait for a
+          // custom audio URL so a slow download cannot block every later turn.
+          var timer
+          var timeout = new Promise(function (resolve) { timer = setTimeout(resolve, 1000) })
+          return Promise.race([started, timeout]).then(remember, function () {}).finally(function () {
+            clearTimeout(timer)
+          })
+        }
+        if (started !== false) remember()
+      }
+
+      function fallback() { return attempt(false) }
+      try {
+        var locks = window.navigator && window.navigator.locks
+        if (locks && typeof locks.request === 'function') {
+          return locks.request(CHIMES_KEY, function () { return attempt(true) }).catch(fallback)
+        }
+      } catch (error) {
+        // Web Locks may be unavailable on non-secure origins.
+      }
+      return fallback()
+    }
+
+    function playSound(kind, override, batch) {
       var cfg = override || state.cfg
       expireMute()
       if (!cfg || !cfg.sound || muteUntil > Date.now()) return
       if (kind === 'error' && !cfg.errorSound) return
 
       if (cfg.soundUrl) {
-        try {
-          var audio = new Audio(cfg.soundUrl)
-          audio.volume = cfg.volume
-          var stop = function () { step('pause chime', function () { audio.pause() }) }
-          var release = function () { playingStops.delete(stop) }
-          audio.onended = release
-          audio.onerror = release
-          var p = audio.play()
-          playingStops.add(stop)
-          if (p && p.catch) p.catch(release)
-        } catch (e) {}
+        playOnce(batch, function () {
+          try {
+            var audio = new Audio(cfg.soundUrl)
+            audio.volume = cfg.volume
+            var stop = function () { step('pause chime', function () { audio.pause() }) }
+            var release = function () { playingStops.delete(stop) }
+            audio.onended = release
+            audio.onerror = release
+            var p = audio.play()
+            playingStops.add(stop)
+            if (p && p.catch) p.catch(release)
+            return p
+          } catch (e) { return false }
+        })
         return
       }
 
       var ac = ensureAudio()
       if (!ac) return
+
+      function sound() { playOnce(batch, function () { schedule(ac, cfg, kind) }) }
 
       // A suspended context resumes asynchronously. Scheduling into it right
       // away drops the notes, which is why the first click used to be silent.
@@ -515,14 +596,14 @@ window.__ModuleLoader__.load({
         state.audioResume = resumed
         resumed.then(function () {
           if (state.activation === activation && state.cfg.sound && muteRevision === revision
-            && muteUntil <= Date.now()) schedule(ac, cfg, kind)
+            && muteUntil <= Date.now()) sound()
         }).catch(function () {}).finally(function () {
           if (state.audioResume === resumed) state.audioResume = null
         })
         return
       }
 
-      schedule(ac, cfg, kind)
+      sound()
     }
 
     /* ---------------------------------------------------------------- counter */
@@ -624,13 +705,17 @@ window.__ModuleLoader__.load({
       }
       function maybeClear() {
         cancelClear()
-        if (!canClear()) return
-        // Give the user time to read before acknowledging the count.
+        if (!canClear() || !state.unread) return
+        // A turn finishing during this delay hasn't had its own reading time.
+        var through = activation.completed
         timer = setTimeout(function () {
-          if (canClear()) clear()
+          if (!canClear()) return
+          state.unread = Math.min(state.unread, activation.completed - through)
+          updateDisplay()
         }, 1200)
       }
       function pageHidden() {
+        cancelClear()
         activation.pageHidden = true
         reportAsking(false)
       }
@@ -662,6 +747,8 @@ window.__ModuleLoader__.load({
         running: !!row.running,
         runningSince: row.running ? (continuing ? previous.runningSince : now) : 0,
         failed: !!(continuing && previous.failed),
+        lastStamp: previous && previous.lastStamp,
+        ordinal: previous ? previous.ordinal : 0,
       }
     }
 
@@ -701,7 +788,7 @@ window.__ModuleLoader__.load({
         var live = new Set()
         var now = Date.now()
         var cfg = state.cfg
-        var finished = 0
+        var finished = []
         var failed = false
 
         for (var id of next.ids) {
@@ -714,11 +801,15 @@ window.__ModuleLoader__.load({
           live.add(id)
           var seen = prev.get(id)
           if (initial || !seen || seen.running !== !!item.running) {
+            var row = snapshotRow(item, seen, now)
             if (!initial && seen && seen.running && now - seen.runningSince >= cfg.minTurnDurationMs) {
-              finished += 1
+              var stamp = Number.isFinite(item.updatedAt) ? item.updatedAt : 0
+              row.ordinal = seen.lastStamp === stamp ? seen.ordinal + 1 : 0
+              row.lastStamp = stamp
+              finished.push(chimeKey(id, stamp, row.ordinal))
               failed = failed || seen.failed
             }
-            prev.set(id, snapshotRow(item, seen, now))
+            prev.set(id, row)
           } else {
             seen.pending = item.pendingInteraction
           }
@@ -730,10 +821,13 @@ window.__ModuleLoader__.load({
         if (initial) return
         // A snapshot may contain many completions. Commit them before drawing
         // and give the user one notification for the simultaneous batch.
-        state.unread += finished
-        refreshAsking(finished > 0)
-        if (finished > 0) {
-          step('completion chime', function () { playSound(failed && cfg.errorSound ? 'error' : 'done') })
+        state.unread += finished.length
+        activation.completed += finished.length
+        refreshAsking(finished.length > 0)
+        if (finished.length > 0) {
+          step('completion chime', function () {
+            playSound(failed && cfg.errorSound ? 'error' : 'done', null, { at: now, keys: finished })
+          })
         }
       }
 
@@ -926,7 +1020,7 @@ window.__ModuleLoader__.load({
 
     // Why the settings form is or is not on screen. Read it from the devtools
     // console with `__DSH_BADGE__.diag` when the page shows nothing.
-    var DIAG = { build: '0.10.0', reason: '', lastError: '', served: null, registered: false }
+    var DIAG = { build: '0.10.1', reason: '', lastError: '', served: null, registered: false }
 
     // `configForms` is not reachable as a property or through ctx.get; the
     // documented way is a dynamic inject, which hands back a child context
@@ -1556,7 +1650,7 @@ window.__ModuleLoader__.load({
         return
       }
 
-      var activation = { ctx: ctx, disposers: new Set(), api: null }
+      var activation = { ctx: ctx, disposers: new Set(), api: null, completed: 0 }
       state.activation = activation
       state.cfg = cfg
       // Published before the wiring: whatever fails below, the console keeps a

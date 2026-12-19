@@ -15,7 +15,8 @@ The same red corner badge ChatGPT puts on its tab, for DeepSeek Harness: the unr
 - When the model stops to ask something, the badge turns into an amber question mark and the title into `(?) DeepSeek Harness`, back to the count once answered
 - On Windows, returning to the foreground clears the taskbar's unread count. A pending question keeps its question mark
 - A chime when a turn finishes, with an optional lower alert for failures. Multiple completions in the same session-list update play a single chime and each count as unread
-- The count clears about 1.2 seconds after the tab becomes visible again
+- Tabs on the same origin share one chime per turn. Each tab keeps its own unread count
+- After the tab stays focused for about 1.2 seconds, it clears only the turns already unread when you returned. New completions remain unread
 
 The tone is synthesised with Web Audio, so the plugin ships no audio files. The badge is drawn on a canvas and swapped into `<link rel="icon">`, keeping the site's own icon underneath.
 
@@ -78,7 +79,7 @@ Override the defaults in the profile's `cordis.patch.yml`. Both `id` and `name` 
 | `soundUrl` | `''` | Custom audio URL, replaces the built-in tone |
 | `volume` | `0.5` | Volume from 0 to 1, applied on a power curve rather than linearly |
 | `minTurnDurationMs` | `1000` | Turns shorter than this stay quiet and raise no badge |
-| `clearOnFocus` | `true` | Clear the count when the tab becomes visible again |
+| `clearOnFocus` | `true` | Clear previously unread turns when you return to the tab |
 | `badgeColor` | `#f5455c` | Hex colour of the badge disc |
 | `badgePosition` | `br` | `br` bottom-right, `tr` top-right |
 | `errorSound` | `false` | Lower alert when a turn fails |
@@ -170,6 +171,7 @@ On Windows, take care with encoding when editing files that contain non-ASCII te
 - The taskbar badge is Windows only and depends on a resident PowerShell helper; on macOS and Linux only the tab badge, the title prefix and the chime remain.
 - The helper finds its window by process name. If DSH is renamed or several instances run, set `desktopBadgeWindow` or turn `desktopBadge` off.
 - Browsers only allow audio after the page has seen a click or a key press; the plugin unlocks the audio context on the first interaction.
+- Tabs coordinate chimes using Web Locks and shared local storage. Only a hash of the turn identifier and a timestamp are stored. The plugin checks the last 15 seconds of records. Isolated tabs, blocked storage, missing Web Locks or delayed notifications can cause duplicate chimes. Manual previews play in the current tab only.
 - The count is a global unread-turn count, not a per-session one.
 
 ## Licence
