@@ -34,19 +34,35 @@ window.__ModuleLoader__.load({
     // waiting" at a glance, including for people who cannot tell the digits
     // apart at 16 px.
     var ASK_COLOR = '#f59e0b'
+    var ASKING_REFRESH_MS = 15000
+    var askingSource = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2)
+    var MUTE_KEY = 'dsh-badge:mute-until'
+    var MAX_MUTE_MINUTES = 1440
+    var muteUntil = 0
+    var muteTimer = null
+    var muteRevision = 0
+    var muteListeners = new Set()
+    var playingStops = new Set()
 
     var state = {
+      activation: null,
       unread: 0,
       pending: 0,
+      interactions: null,
       reportedAsking: null,
+      desiredAsking: null,
+      askingInFlight: false,
+      askingRetry: null,
+      closingRetried: false,
       baseIcon: null,
       baseIconLoaded: false,
       baseHref: null,
       badgePainted: false,
+      badgeHref: null,
       iconLink: null,
+      iconCreated: false,
       audio: null,
-      audioArmed: false,
-      autoClearArmed: false,
+      audioResume: null,
       cfg: null,
       prev: new Map(),
     }
@@ -113,6 +129,19 @@ window.__ModuleLoader__.load({
       }
     }
 
+    function own(ctx, label, dispose) {
+      if (typeof dispose !== 'function') return
+      var activation = state.activation
+      function release() {
+        if (!activation.disposers.delete(release)) return
+        step(label, dispose)
+      }
+      activation.disposers.add(release)
+      if (ctx && ctx !== activation.ctx && typeof ctx.effect === 'function') {
+        ctx.effect(function () { return release }, label)
+      }
+    }
+
     /* ---------------------------------------------------------------- config */
 
     function readConfig(raw) {
@@ -158,6 +187,8 @@ window.__ModuleLoader__.load({
     function iconLink() {
       if (state.iconLink && state.iconLink.parentNode) return state.iconLink
       var link = document.querySelector('link[rel~="icon"]')
+      state.baseHref = link ? link.getAttribute('href') : null
+      state.iconCreated = !link
       if (!link) {
         link = document.createElement('link')
         link.rel = 'icon'
@@ -168,22 +199,17 @@ window.__ModuleLoader__.load({
     }
 
     // Capture the site's own icon once, before any badge replaces the href.
-    function loadBaseIcon() {
+    function loadBaseIcon(activation) {
       if (state.baseIconLoaded) return
       state.baseIconLoaded = true
       var link = document.querySelector('link[rel~="icon"]')
       var href = link && link.getAttribute('href')
       if (!href) return
-      // Kept as text, not only as an Image: turning the badge off has to put
-      // the original href back, and redrawing cannot do that faithfully.
-      state.baseHref = href
       var img = new Image()
       img.onload = function () {
+        if (state.activation !== activation) return
         state.baseIcon = img
-        if (state.unread > 0) paint()
-      }
-      img.onerror = function () {
-        state.baseIcon = null
+        if (state.unread > 0 || state.pending > 0) step('favicon', paint)
       }
       img.src = href
     }
@@ -198,18 +224,24 @@ window.__ModuleLoader__.load({
       g.closePath()
     }
 
+    function restoreIcon() {
+      if (!state.badgePainted) return
+      state.badgePainted = false
+      var link = state.iconLink
+      if (!link || !link.parentNode || link.getAttribute('href') !== state.badgeHref) return
+      if (state.iconCreated) link.remove()
+      else if (state.baseHref === null) link.removeAttribute('href')
+      else link.setAttribute('href', state.baseHref)
+    }
+
     function paint() {
       var cfg = state.cfg
       if (!cfg || typeof document === 'undefined') return
 
-      // Badge switched off while a count was showing: put the site's own icon
-      // back instead of returning, or the last painted number would stay on
-      // the tab until a reload.
-      if (!cfg.badge) {
-        if (state.badgePainted && state.baseHref) {
-          state.badgePainted = false
-          iconLink().setAttribute('href', state.baseHref)
-        }
+      var asking = state.pending > 0
+      var count = state.unread
+      if (!cfg.badge || (!asking && count === 0)) {
+        restoreIcon()
         return
       }
 
@@ -227,33 +259,30 @@ window.__ModuleLoader__.load({
         g.fill()
       }
 
-      var asking = state.pending > 0
-      var count = state.unread
-      if (asking || count > 0) {
-        // A blocked turn outranks the count: the user has to answer before
-        // anything else can move, so the tab says so with a question mark.
-        var label = asking ? '?' : count > 99 ? '99+' : String(count)
-        var r = ICON_SIZE * 0.33
-        var cx = cfg.badgePosition === 'tr' ? r + 1 : ICON_SIZE - r - 1
-        var cy = r + 1
+      // A pending question takes priority over the unread count.
+      var label = asking ? '?' : count > 99 ? '99+' : String(count)
+      var r = ICON_SIZE * 0.33
+      var cx = ICON_SIZE - r - 1
+      var cy = cfg.badgePosition === 'tr' ? r + 1 : ICON_SIZE - r - 1
 
-        g.beginPath()
-        g.arc(cx, cy, r, 0, Math.PI * 2)
-        g.fillStyle = asking ? ASK_COLOR : cfg.badgeColor
-        g.fill()
-        g.lineWidth = 3
-        g.strokeStyle = 'rgba(255, 255, 255, 0.92)'
-        g.stroke()
+      g.beginPath()
+      g.arc(cx, cy, r, 0, Math.PI * 2)
+      g.fillStyle = asking ? ASK_COLOR : cfg.badgeColor
+      g.fill()
+      g.lineWidth = 3
+      g.strokeStyle = 'rgba(255, 255, 255, 0.92)'
+      g.stroke()
 
-        g.fillStyle = '#ffffff'
-        g.font = 'bold ' + (label.length > 2 ? 19 : label.length > 1 ? 25 : 30) + 'px system-ui, sans-serif'
-        g.textAlign = 'center'
-        g.textBaseline = 'middle'
-        g.fillText(label, cx, cy + 1)
-      }
+      g.fillStyle = '#ffffff'
+      g.font = 'bold ' + (label.length > 2 ? 19 : label.length > 1 ? 25 : 30) + 'px system-ui, sans-serif'
+      g.textAlign = 'center'
+      g.textBaseline = 'middle'
+      g.fillText(label, cx, cy + 1)
 
-      iconLink().setAttribute('href', canvas.toDataURL('image/png'))
-      state.badgePainted = asking || count > 0
+      var href = canvas.toDataURL('image/png')
+      iconLink().setAttribute('href', href)
+      state.badgeHref = href
+      state.badgePainted = true
     }
 
     /* ----------------------------------------------------------------- title */
@@ -278,7 +307,18 @@ window.__ModuleLoader__.load({
         else if (state.unread > 0) next = '(' + state.unread + ') ' + base
       }
       state.lastWritten = next
-      document.title = next
+      if (current !== next) document.title = next
+    }
+
+    function watchTitle(ctx) {
+      if (typeof MutationObserver !== 'function') return
+      var activation = state.activation
+      var observer = new MutationObserver(function () {
+        if (state.activation === activation && (state.unread > 0 || state.pending > 0)
+          && document.title !== state.lastWritten) applyTitle()
+      })
+      observer.observe(document.head, { childList: true, subtree: true, characterData: true })
+      own(ctx, 'dsh-badge: document title', function () { observer.disconnect() })
     }
 
     /* ----------------------------------------------------------------- sound */
@@ -293,34 +333,102 @@ window.__ModuleLoader__.load({
           return null
         }
       }
-      if (state.audio.state === 'suspended') {
-        try {
-          state.audio.resume()
-        } catch (e) {}
-      }
       return state.audio
     }
 
     // Browsers block audio until the user interacts with the page. Resume on
     // the first gesture and keep listening only until it works once.
     //
-    // Armed at module level, not per apply: a settings write reloads the entry,
-    // and run again this would stack a fresh pair of window listeners on every
-    // write. Nothing here is disposed by the fiber, so the guard is the fix.
-    function armAudio() {
-      if (state.audioArmed) return
-      state.audioArmed = true
-
+    function armAudio(ctx) {
+      function detach() {
+        window.removeEventListener('pointerdown', unlock, true)
+        window.removeEventListener('keydown', unlock, true)
+      }
       function unlock() {
+        if (!state.cfg || !state.cfg.sound) return
         var ac = ensureAudio()
-        if (ac && ac.state === 'running') {
-          window.removeEventListener('pointerdown', unlock, true)
-          window.removeEventListener('keydown', unlock, true)
-          state.audioArmed = false
-        }
+        if (!ac) return
+        if (ac.state === 'running') detach()
+        else Promise.resolve(ac.resume()).then(detach, function () {})
       }
       window.addEventListener('pointerdown', unlock, true)
       window.addEventListener('keydown', unlock, true)
+      own(ctx, 'dsh-badge: audio unlock', detach)
+    }
+
+    function readMuteDeadline() {
+      try {
+        return Number(window.localStorage.getItem(MUTE_KEY))
+      } catch (error) {
+        return muteUntil
+      }
+    }
+
+    function updateMute(deadline) {
+      var now = Date.now()
+      if (deadline > 0 && deadline <= now) {
+        try {
+          var storage = window.localStorage
+          if (Number(storage.getItem(MUTE_KEY)) === deadline) storage.removeItem(MUTE_KEY)
+        } catch (error) {
+          // Only an available storage can expire the persisted timer.
+        }
+      }
+      var next = Number.isSafeInteger(deadline) && deadline <= 8.64e15 && deadline > now ? deadline : 0
+      clearTimeout(muteTimer)
+      muteTimer = null
+      if (next !== muteUntil) {
+        muteUntil = next
+        if (next) {
+          muteRevision += 1
+          state.audioResume = null
+          for (var stop of playingStops) stop()
+          playingStops.clear()
+        }
+        for (var listener of muteListeners) listener()
+      }
+      if (next) {
+        muteTimer = setTimeout(function () {
+          if (next <= Date.now()) expireMute()
+          else updateMute(next)
+        }, Math.min(next - now, 2147483647))
+      }
+    }
+
+    function expireMute() {
+      if (muteUntil && muteUntil <= Date.now()) updateMute(readMuteDeadline() || muteUntil)
+    }
+
+    function setMuteDeadline(deadline) {
+      try {
+        if (deadline) window.localStorage.setItem(MUTE_KEY, String(deadline))
+        else window.localStorage.removeItem(MUTE_KEY)
+      } catch (error) {
+        // The timer still works for this page when storage is unavailable.
+      }
+      updateMute(deadline)
+    }
+
+    function subscribeMute(listener) {
+      muteListeners.add(listener)
+      return function () { muteListeners.delete(listener) }
+    }
+
+    function armMute(ctx) {
+      function sync(event) {
+        if (!event || event.key === MUTE_KEY || event.key === null) updateMute(readMuteDeadline())
+      }
+      window.addEventListener('storage', sync)
+      window.addEventListener('focus', expireMute)
+      document.addEventListener('visibilitychange', expireMute)
+      own(ctx, 'dsh-badge: timed mute', function () {
+        window.removeEventListener('storage', sync)
+        window.removeEventListener('focus', expireMute)
+        document.removeEventListener('visibilitychange', expireMute)
+        clearTimeout(muteTimer)
+        muteTimer = null
+      })
+      sync()
     }
 
     function tone(ac, freq, at, duration, type, volume) {
@@ -333,8 +441,15 @@ window.__ModuleLoader__.load({
       gain.gain.exponentialRampToValueAtTime(0.0001, at + duration)
       osc.connect(gain)
       gain.connect(ac.destination)
+      var stop = function () { step('stop chime', function () { osc.stop() }) }
+      osc.onended = function () {
+        playingStops.delete(stop)
+        osc.disconnect()
+        gain.disconnect()
+      }
       osc.start(at)
       osc.stop(at + duration + 0.02)
+      playingStops.add(stop)
     }
 
     function schedule(ac, cfg, kind) {
@@ -368,15 +483,21 @@ window.__ModuleLoader__.load({
 
     function playSound(kind, override) {
       var cfg = override || state.cfg
-      if (!cfg || !cfg.sound) return
+      expireMute()
+      if (!cfg || !cfg.sound || muteUntil > Date.now()) return
       if (kind === 'error' && !cfg.errorSound) return
 
       if (cfg.soundUrl) {
         try {
           var audio = new Audio(cfg.soundUrl)
           audio.volume = cfg.volume
+          var stop = function () { step('pause chime', function () { audio.pause() }) }
+          var release = function () { playingStops.delete(stop) }
+          audio.onended = release
+          audio.onerror = release
           var p = audio.play()
-          if (p && p.catch) p.catch(function () {})
+          playingStops.add(stop)
+          if (p && p.catch) p.catch(release)
         } catch (e) {}
         return
       }
@@ -387,13 +508,18 @@ window.__ModuleLoader__.load({
       // A suspended context resumes asynchronously. Scheduling into it right
       // away drops the notes, which is why the first click used to be silent.
       if (ac.state === 'suspended' && typeof ac.resume === 'function') {
-        var resumed = ac.resume()
-        if (resumed && typeof resumed.then === 'function') {
-          resumed.then(function () {
-            schedule(ac, cfg, kind)
-          }).catch(function () {})
-          return
-        }
+        if (state.audioResume) return
+        var activation = state.activation
+        var revision = muteRevision
+        var resumed = Promise.resolve(ac.resume())
+        state.audioResume = resumed
+        resumed.then(function () {
+          if (state.activation === activation && state.cfg.sound && muteRevision === revision
+            && muteUntil <= Date.now()) schedule(ac, cfg, kind)
+        }).catch(function () {}).finally(function () {
+          if (state.audioResume === resumed) state.audioResume = null
+        })
+        return
       }
 
       schedule(ac, cfg, kind)
@@ -401,80 +527,160 @@ window.__ModuleLoader__.load({
 
     /* ---------------------------------------------------------------- counter */
 
+    function updateDisplay() {
+      step('favicon', paint)
+      step('title', applyTitle)
+    }
+
     function clear() {
       if (state.unread === 0) return
       state.unread = 0
-      paint()
-      applyTitle()
-    }
-
-    function bump(kind) {
-      state.unread += 1
-      paint()
-      applyTitle()
-      playSound(kind || 'done')
+      updateDisplay()
     }
 
     // The tab shows one question mark no matter how many sessions are waiting;
     // the count underneath is kept so it returns once the answers are in.
-    function setAsking(count) {
+    function setAsking(count, unreadChanged) {
       var next = count > 0 ? count : 0
       var open = next > 0
       var changed = open !== (state.pending > 0)
       state.pending = next
-      if (changed) {
-        paint()
-        applyTitle()
+      if (changed || unreadChanged) updateDisplay()
+      reportAsking(open && !state.activation.pageHidden)
+    }
+
+    function cancelAskingRetry() {
+      clearTimeout(state.askingRetry)
+      state.askingRetry = null
+    }
+
+    function flushAsking() {
+      var open = state.desiredAsking
+      if (state.askingInFlight || state.askingRetry !== null || open === state.reportedAsking
+        || typeof window.fetch !== 'function') return
+      state.askingInFlight = true
+
+      function settled(response) {
+        state.askingInFlight = false
+        // A deployment without the taskbar route has no question state to retry.
+        if (response && (response.ok || [403, 404, 405].includes(response.status))) {
+          state.reportedAsking = open
+          if (response.ok && open && state.desiredAsking === open && state.activation) {
+            state.askingRetry = setTimeout(function () {
+              state.askingRetry = null
+              state.reportedAsking = null
+              flushAsking()
+            }, ASKING_REFRESH_MS)
+            state.askingRetry.unref?.()
+          } else {
+            flushAsking()
+          }
+          return
+        }
+        state.reportedAsking = null
+        if (!state.activation) {
+          if (state.desiredAsking !== false || state.closingRetried) return
+          state.closingRetried = true
+        }
+        state.askingRetry = setTimeout(function () {
+          state.askingRetry = null
+          flushAsking()
+        }, 1000)
+        state.askingRetry.unref?.()
       }
-      // A question card never reaches the host process, so the taskbar learns
-      // about it here. One boolean per transition, and only when it changes.
-      if (open !== state.reportedAsking) {
-        state.reportedAsking = open
-        reportAsking(open)
+
+      try {
+        var pending = window.fetch('/dsh-badge/api/asking', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ asking: open, source: askingSource }),
+          keepalive: true,
+        })
+        Promise.resolve(pending).then(settled, function () { settled() })
+      } catch (error) {
+        settled()
       }
     }
 
     function reportAsking(open) {
-      try {
-        if (typeof window === 'undefined' || typeof window.fetch !== 'function') return
-        var pending = window.fetch('/dsh-badge/api/asking', {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ asking: open }),
-          keepalive: true,
-        })
-        if (pending && typeof pending.then === 'function') {
-          pending.then(function () {}, function () {})
-        }
-      } catch (error) {
-        // No host route (older deployment, or a non-web client): the tab still
-        // shows the question mark.
+      if (state.desiredAsking !== open) {
+        state.desiredAsking = open
+        state.closingRetried = false
+        cancelAskingRetry()
       }
+      flushAsking()
     }
 
-    function armAutoClear() {
-      if (typeof document === 'undefined') return
-      // Same reason as armAudio: these listeners outlive the fiber, so arming
-      // them again on every settings reload would stack one more pair each time.
-      if (state.autoClearArmed) return
-      state.autoClearArmed = true
+    function armAutoClear(ctx) {
+      var timer
+      var activation = state.activation
 
+      function canClear() {
+        return state.cfg && state.cfg.clearOnFocus && document.visibilityState === 'visible'
+          && (typeof document.hasFocus !== 'function' || document.hasFocus())
+      }
+      function cancelClear() {
+        clearTimeout(timer)
+      }
       function maybeClear() {
-        if (!state.cfg || !state.cfg.clearOnFocus) return
-        if (document.visibilityState !== 'visible') return
-        // Small delay: the user may be glancing at the tab, not reading it.
-        setTimeout(clear, 1200)
+        cancelClear()
+        if (!canClear()) return
+        // Give the user time to read before acknowledging the count.
+        timer = setTimeout(function () {
+          if (canClear()) clear()
+        }, 1200)
+      }
+      function pageHidden() {
+        activation.pageHidden = true
+        reportAsking(false)
+      }
+      function pageShown() {
+        activation.pageHidden = false
+        step('interactions update', refreshAsking)
       }
       document.addEventListener('visibilitychange', maybeClear)
-      window.addEventListener('focus', function () {
-        setTimeout(maybeClear, 200)
+      window.addEventListener('focus', maybeClear)
+      window.addEventListener('blur', cancelClear)
+      window.addEventListener('pagehide', pageHidden)
+      window.addEventListener('pageshow', pageShown)
+      own(ctx, 'dsh-badge: focus listeners', function () {
+        cancelClear()
+        document.removeEventListener('visibilitychange', maybeClear)
+        window.removeEventListener('focus', maybeClear)
+        window.removeEventListener('blur', cancelClear)
+        window.removeEventListener('pagehide', pageHidden)
+        window.removeEventListener('pageshow', pageShown)
       })
     }
 
     /* --------------------------------------------------------------- sessions */
 
-    function snapshotRow(row) {
-      return { pending: row.pendingInteraction, running: !!row.running, runningSince: 0 }
+    function snapshotRow(row, previous, now) {
+      var continuing = row.running && previous && previous.running
+      return {
+        pending: row.pendingInteraction,
+        running: !!row.running,
+        runningSince: row.running ? (continuing ? previous.runningSince : now) : 0,
+        failed: !!(continuing && previous.failed),
+      }
+    }
+
+    function watchTurnErrors(ctx) {
+      if (!ctx || typeof ctx.inject !== 'function') return
+      var activation = state.activation
+      ctx.inject(['remote'], function (child) {
+        if (state.activation !== activation) return
+        var scope = child || ctx
+        step('turn errors subscribe', function () {
+          var remote = injected(scope, 'remote')
+          if (!remote || typeof remote.$on !== 'function') return
+          var off = remote.$on('api-session/error', function (id) {
+            var turn = state.prev.get(id)
+            if (state.activation === activation && turn && turn.running) turn.failed = true
+          })
+          own(scope, 'dsh-badge: turn errors', off)
+        })
+      })
     }
 
     // The session list is a service from another fiber: its snapshot can be
@@ -487,152 +693,98 @@ window.__ModuleLoader__.load({
       }
 
       var prev = state.prev
+      var activation = state.activation
 
-      function read() {
-        try {
-          return list.getSnapshot() || {}
-        } catch (error) {
-          noteError('sessions snapshot', error)
-          return {}
-        }
-      }
+      function sync(initial) {
+        var next = step('sessions snapshot', function () { return list.getSnapshot() })
+        if (!next || !Array.isArray(next.ids) || !next.byId) return
+        var live = new Set()
+        var now = Date.now()
+        var cfg = state.cfg
+        var finished = 0
+        var failed = false
 
-      function idsOf(snap) {
-        return snap && snap.ids ? snap.ids : []
-      }
-
-      function rowOf(snap, id) {
-        return (snap && snap.byId && snap.byId[id]) || null
-      }
-
-      // First pass only records where each session stands; nothing has finished
-      // yet, so nothing is counted.
-      var first = read()
-      var ids = idsOf(first)
-      for (var i = 0; i < ids.length; i++) {
-        var row = rowOf(first, ids[i])
-        if (!row) continue
-        // Child sessions are not the user's turns; they are left out of the
-        // bookkeeping entirely so nothing downstream has to special-case them.
-        if (row.origin === 'subagent' || row.parentId) continue
-        prev.set(ids[i], snapshotRow(row))
-      }
-
-      function sync() {
-        var next = read()
-        var nextIds = idsOf(next)
-        for (var j = 0; j < nextIds.length; j++) {
-          var id = nextIds[j]
-          var item = rowOf(next, id)
-          if (!item) continue
-          // A child session is not a turn the user started: subagents carry
-          // origin "subagent", and an Agent Team teammate carries a parent id
-          // instead. Either way it must not raise the count.
-          if (item.origin === 'subagent' || item.parentId) continue
-
-          var seen = prev.get(id)
-          if (!seen) {
-            prev.set(id, snapshotRow(item))
+        for (var id of next.ids) {
+          var item = next.byId[id]
+          if (!item) {
+            if (prev.has(id)) live.add(id)
             continue
           }
-
-          if (!seen.running && item.running) {
-            seen.runningSince = Date.now()
-          }
-
-          if (seen.running && !item.running) {
-            var elapsed = seen.runningSince ? Date.now() - seen.runningSince : null
-            var min = state.cfg ? state.cfg.minTurnDurationMs : 1000
-            if (elapsed === null || elapsed >= min) bump('done')
-          }
-
-          seen.pending = item.pendingInteraction
-          seen.running = !!item.running
-          prev.set(id, seen)
-        }
-
-        // Sessions come and go; without this the bookkeeping map keeps every
-        // id that was ever open.
-        if (prev.size > nextIds.length) {
-          var alive = {}
-          for (var k = 0; k < nextIds.length; k++) alive[nextIds[k]] = true
-          prev.forEach(function (value, key) {
-            if (!alive[key]) prev.delete(key)
-          })
-        }
-
-        // One question on any session is enough to switch the tab to "?"; the
-        // count underneath is kept so it reappears once the answer is in.
-        var asking = 0
-        prev.forEach(function (entry) {
-          if (entry.pending) asking += 1
-        })
-        setAsking(asking)
-      }
-
-      // A throwing listener would propagate into the store's notify loop and
-      // take every other subscriber with it.
-      var unsubscribe = null
-      try {
-        unsubscribe = list.subscribe(function () {
-          try {
-            sync()
-          } catch (error) {
-            noteError('sessions update', error)
-          }
-        })
-      } catch (error) {
-        noteError('sessions subscribe', error)
-      }
-
-      if (ctx && typeof ctx.effect === 'function' && typeof unsubscribe === 'function') {
-        step('session watch', function () {
-          ctx.effect(function () {
-            return function () {
-              try {
-                unsubscribe()
-              } catch (error) {}
+          if (item.origin === 'subagent' || item.parentId) continue
+          live.add(id)
+          var seen = prev.get(id)
+          if (initial || !seen || seen.running !== !!item.running) {
+            if (!initial && seen && seen.running && now - seen.runningSince >= cfg.minTurnDurationMs) {
+              finished += 1
+              failed = failed || seen.failed
             }
-          }, 'dsh-badge: session watch')
+            prev.set(id, snapshotRow(item, seen, now))
+          } else {
+            seen.pending = item.pendingInteraction
+          }
+        }
+
+        prev.forEach(function (value, key) {
+          if (!live.has(key)) prev.delete(key)
         })
+        if (initial) return
+        // A snapshot may contain many completions. Commit them before drawing
+        // and give the user one notification for the simultaneous batch.
+        state.unread += finished
+        refreshAsking(finished > 0)
+        if (finished > 0) {
+          step('completion chime', function () { playSound(failed && cfg.errorSound ? 'error' : 'done') })
+        }
       }
+
+      sync(true)
+      var unsubscribe = step('sessions subscribe', function () {
+        return list.subscribe(function () {
+          if (state.activation !== activation) return
+          step('sessions update', function () { sync(false) })
+        })
+      })
+      own(ctx, 'dsh-badge: session watch', unsubscribe)
       return true
     }
 
-    // A pending question or approval is not on the session rows: it lives on the
-    // uiSession service's status map. Reading the rows alone is why the tab
-    // never showed a question mark.
-    function bindInteractions(ctx, source) {
-      if (!source || typeof source.getSnapshot !== 'function') return
-      function refresh() {
-        try {
-          var snapshot = source.getSnapshot()
-          var asking = 0
-          if (snapshot && typeof snapshot.forEach === 'function') {
-            snapshot.forEach(function (status, id) {
-              if (!status || !status.pendingInteraction) return
-              if (!state.prev.has(id)) return
-              asking += 1
-            })
-          }
-          setAsking(asking)
-        } catch (error) {
-          noteError('interactions update', error)
-        }
+    // Both stores can change: the session list owns which sessions are eligible,
+    // while uiSession owns the pending questions for those sessions.
+    function refreshAsking(unreadChanged) {
+      var binding = state.interactions
+      var snapshot = binding && step('interactions snapshot', function () { return binding.source.getSnapshot() })
+      var asking = 0
+      if (snapshot && typeof snapshot.forEach === 'function') {
+        snapshot.forEach(function (entry, id) {
+          if (entry && (binding.pendingOnly || entry.pendingInteraction) && state.prev.has(id)) asking += 1
+        })
+      } else {
+        state.prev.forEach(function (entry) {
+          if (entry.pending) asking += 1
+        })
       }
-      refresh()
-      if (typeof source.subscribe !== 'function' || !ctx || typeof ctx.effect !== 'function') return
-      step('interactions watch', function () {
-        ctx.effect(function () {
-          try {
-            var off = source.subscribe(refresh)
-            return typeof off === 'function' ? off : function () {}
-          } catch (error) {
-            noteError('interactions subscribe', error)
-            return function () {}
-          }
-        }, 'dsh-badge: interactions')
+      setAsking(asking, unreadChanged)
+    }
+
+    function bindInteractions(ctx, uiSession) {
+      var pending = uiSession && uiSession.pendingInteractions
+      var source = pending && typeof pending.getSnapshot === 'function' ? pending : uiSession && uiSession.sessionStatus
+      if (!source || typeof source.getSnapshot !== 'function') return false
+      var binding = { source: source, pendingOnly: source === pending }
+      state.interactions = binding
+      step('interactions update', refreshAsking)
+      var off = step('interactions subscribe', function () {
+        if (typeof source.subscribe === 'function') {
+          return source.subscribe(function () {
+            if (state.interactions === binding) step('interactions update', refreshAsking)
+          })
+        }
       })
+      own(ctx, 'dsh-badge: interactions', function () {
+        if (state.interactions === binding) state.interactions = null
+        if (typeof off === 'function') off()
+      })
+      return true
     }
 
     function watchInteractions(ctx) {
@@ -641,16 +793,14 @@ window.__ModuleLoader__.load({
       // `cannot get property "uiSession" without inject` for any name outside
       // the inject list, and that throw became a failed entry on boot.
       var direct = service(ctx, 'uiSession')
-      if (direct && direct.sessionStatus) {
-        bindInteractions(ctx, direct.sessionStatus)
-        return
-      }
+      if (bindInteractions(ctx, direct)) return
       if (typeof ctx.inject !== 'function') return
+      var activation = state.activation
       step('interactions inject', function () {
         ctx.inject(['uiSession'], function (child) {
+          if (state.activation !== activation) return
           try {
-            var live = service(child, 'uiSession')
-            if (live && live.sessionStatus) bindInteractions(ctx, live.sessionStatus)
+            bindInteractions(child, service(child, 'uiSession'))
           } catch (error) {
             noteError('interactions inject', error)
           }
@@ -698,6 +848,12 @@ window.__ModuleLoader__.load({
         presetBeep: '单声方波',
         presetRise: '三音上行',
         preview: '试听当前音色',
+        muteDuration: '定时静音（分钟）',
+        muteStart: '开始静音',
+        muteRestart: '重新计时',
+        muteEnd: '结束静音',
+        muteUntil: '提示音静音至',
+        muteHint: '输入 1 至 1440 分钟，到期自动恢复提示音。',
         autoSaved: '已自动保存',
         retrySave: '重试保存',
         discard: '取消修改',
@@ -737,6 +893,12 @@ window.__ModuleLoader__.load({
         presetBeep: 'Square blip',
         presetRise: 'Three-note rise',
         preview: 'Preview current tone',
+        muteDuration: 'Timed mute (minutes)',
+        muteStart: 'Start mute',
+        muteRestart: 'Restart timer',
+        muteEnd: 'End mute',
+        muteUntil: 'Chime muted until',
+        muteHint: 'Set 1 to 1440 minutes. Chimes resume automatically when the timer expires.',
         autoSaved: 'Saved automatically',
         retrySave: 'Retry save',
         discard: 'Discard',
@@ -778,7 +940,9 @@ window.__ModuleLoader__.load({
       // properties. They are no longer in the plugin-wide inject list (a missing
       // one must not park the whole entry in `pending`); the card still needs
       // them, and this is the scoped way to ask for them.
+      var activation = state.activation
       ctx.inject(['configForms', 'slots', 'locale'], function (child) {
+        if (state.activation !== activation) return
         try {
           mountSettingsCard(child)
         } catch (error) {
@@ -788,6 +952,7 @@ window.__ModuleLoader__.load({
     }
 
     function mountSettingsCard(ctx) {
+      var activation = state.activation
       var configForms = injected(ctx, 'configForms')
       var slots = injected(ctx, 'slots')
       var locale = injected(ctx, 'locale')
@@ -952,6 +1117,45 @@ window.__ModuleLoader__.load({
         })
       }
 
+      function MuteControls(props) {
+        var translate = props.translate
+        var pair = react.useState('30')
+        var minutes = Number(pair[0])
+        var valid = Number.isInteger(minutes) && minutes >= 1 && minutes <= MAX_MUTE_MINUTES
+        var muted = props.deadline > Date.now()
+        var options = [{ value: 'start', label: translate(muted ? 'muteRestart' : 'muteStart') }]
+        return jsxs('div', {
+          style: ROW,
+          children: [
+            jsxs('label', {
+              style: LABEL,
+              children: [translate('muteDuration'), ' ', jsx('input', {
+                type: 'number', min: 1, max: MAX_MUTE_MINUTES, step: 1,
+                style: { marginLeft: 8, width: '6ch', font: 'inherit', color: 'inherit', background: 'transparent' },
+                value: pair[0],
+                onChange: function (event) { pair[1](event.target.value) },
+              })],
+            }),
+            jsxs('div', {
+              style: { display: 'flex', flexWrap: 'wrap', gap: 8 },
+              children: [
+                choice(options, '', function () {
+                  if (state.activation === activation && valid) setMuteDeadline(Date.now() + minutes * 60000)
+                }, !valid),
+                muted ? choice([{ value: 'end', label: translate('muteEnd') }], '', function () {
+                  if (state.activation === activation) setMuteDeadline(0)
+                }, false) : null,
+              ],
+            }),
+            jsx('p', {
+              style: HINT,
+              role: 'status',
+              children: muted ? translate('muteUntil') + ' ' + new Date(props.deadline).toLocaleString() : translate('muteHint'),
+            }),
+          ],
+        })
+      }
+
       function BadgeCard(props) {
         var translate = props.t || t
         var snapshot = props.useBadgeCard(function (state) {
@@ -963,6 +1167,7 @@ window.__ModuleLoader__.load({
         var draftPair = react.useState({})
         var draft = draftPair[0] || {}
         var setDraft = draftPair[1]
+        var deadline = react.useSyncExternalStore(subscribeMute, function () { return muteUntil })
         if (props.view === 'summary') return translate('description')
 
         var writable = snapshot.writable !== false
@@ -1109,7 +1314,7 @@ window.__ModuleLoader__.load({
                 }, !writable),
                 jsx('button', {
                   type: 'button',
-                  disabled: !writable,
+                  disabled: !writable || deadline > Date.now(),
                   onClick: function () {
                     playSound('done', { sound: true, soundPreset: preset, volume: volume, soundUrl: '' })
                   },
@@ -1252,6 +1457,7 @@ window.__ModuleLoader__.load({
             toggleRow('sound', 'soundToggle', 'soundToggleHint'),
             toggleRow('desktopBadge', 'desktopBadgeToggle', 'desktopBadgeToggleHint'),
             toggleRow('clearOnFocus', 'clearOnFocusToggle', 'clearOnFocusToggleHint'),
+            jsx(MuteControls, { deadline: deadline, translate: translate }),
             footer,
           ],
         })
@@ -1289,9 +1495,9 @@ window.__ModuleLoader__.load({
               for (var key in values) {
                 if (Object.prototype.hasOwnProperty.call(values, key)) patch[key] = values[key]
               }
-              if (!state.cfg) return
+              if (state.activation !== activation) return
               state.cfg = Object.assign({}, state.cfg, patch)
-              if (state.unread > 0) paint()
+              if (state.unread > 0 || state.pending > 0) paint()
             }
             applyAccepted()
             if (typeof scope.subscribe === 'function') {
@@ -1342,27 +1548,63 @@ window.__ModuleLoader__.load({
 
     function applyInner(ctx, config) {
       var cfg = readConfig(config)
-      if (!cfg.enabled) return
       if (typeof document === 'undefined') return
+      if (state.activation) deactivate(state.activation)
+      if (!cfg.enabled) {
+        state.unread = 0
+        state.prev.clear()
+        return
+      }
 
+      var activation = { ctx: ctx, disposers: new Set(), api: null }
+      state.activation = activation
       state.cfg = cfg
       // Published before the wiring: whatever fails below, the console keeps a
       // handle on the plugin and on the reason it gave up.
-      exposeApi()
+      activation.api = exposeApi(activation)
+      if (ctx && typeof ctx.effect === 'function') {
+        step('dispose effect', function () {
+          ctx.effect(function () { return function () { deactivate(activation) } }, 'dsh-badge: client')
+        })
+      }
 
-      step('icon', loadBaseIcon)
-      step('audio', armAudio)
-      step('autoclear', armAutoClear)
+      step('icon', function () { loadBaseIcon(activation) })
+      if (state.unread > 0) updateDisplay()
+      step('mute', function () { armMute(ctx) })
+      step('audio', function () { armAudio(ctx) })
+      step('autoclear', function () { armAutoClear(ctx) })
+      if (cfg.titlePrefix) step('title', function () { watchTitle(ctx) })
       step('sessions', function () {
         armSessions(ctx)
       })
+      if (cfg.errorSound) step('turn errors', function () { watchTurnErrors(ctx) })
       step('interactions', function () {
+        state.interactions = null
         watchInteractions(ctx)
+        refreshAsking()
       })
       // A broken settings card must never cost the user the badge or the chime.
       step('settings', function () {
         setupSettingsCard(ctx)
       })
+    }
+
+    function deactivate(activation) {
+      if (state.activation !== activation) return
+      state.activation = null
+      for (var dispose of activation.disposers) dispose()
+      state.cfg = null
+      state.pending = 0
+      state.audioResume = null
+      cancelAskingRetry()
+      if (state.desiredAsking !== null) reportAsking(false)
+      step('restore favicon', restoreIcon)
+      state.iconLink = null
+      state.baseIcon = null
+      state.baseIconLoaded = false
+      if (state.lastWritten && document.title === state.lastWritten) document.title = state.lastBase
+      state.lastWritten = null
+      if (window.__DSH_BADGE__ === activation.api) delete window.__DSH_BADGE__
     }
 
     // The session service is the one thing the badge cannot work without, so it
@@ -1382,7 +1624,9 @@ window.__ModuleLoader__.load({
         return
       }
       if (!ctx || typeof ctx.inject !== 'function') return
+      var activation = state.activation
       ctx.inject(['sessions'], function (child) {
+        if (state.activation !== activation) return
         try {
           var late = service(child, 'sessions')
           if (late && late.list) bind(late, child)
@@ -1392,26 +1636,26 @@ window.__ModuleLoader__.load({
       })
     }
 
-    function exposeApi() {
+    function exposeApi(activation) {
       // Manual hooks: `__DSH_BADGE__.test(3)` in the devtools console,
       // and the same surface the demo page drives.
-      window.__DSH_BADGE__ = {
+      var api = {
         // Live values, not the boot copy: the settings scope replaces state.cfg.
         get config() {
           return state.cfg
         },
         diag: DIAG,
         test: function (count) {
+          if (state.activation !== activation) return state.unread
           state.unread = typeof count === 'number' && count > 0 ? Math.floor(count) : 1
-          paint()
-          applyTitle()
+          updateDisplay()
           playSound('done')
           return state.unread
         },
         setCount: function (count) {
+          if (state.activation !== activation) return state.unread
           state.unread = Math.max(0, Math.floor(count || 0))
-          paint()
-          applyTitle()
+          updateDisplay()
           return state.unread
         },
         getCount: function () {
@@ -1420,11 +1664,15 @@ window.__ModuleLoader__.load({
         lastChime: function () {
           return state.lastChime
         },
-        clear: clear,
+        clear: function () {
+          if (state.activation === activation) clear()
+        },
         sound: function (kind) {
-          playSound(kind === 'error' ? 'error' : 'done')
+          if (state.activation === activation) playSound(kind === 'error' ? 'error' : 'done')
         },
       }
+      window.__DSH_BADGE__ = api
+      return api
     }
 
     exports.apply = apply

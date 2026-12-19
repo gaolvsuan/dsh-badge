@@ -29,8 +29,8 @@ async function loadClient(options = {}) {
   return { env, mod: mod.factory(options.require || function () { throw new Error('no require') }) }
 }
 
-function makeContext2d() {
-  return new Proxy({}, {
+function makeContext2d(badgeArcs) {
+  return new Proxy({ arc: (x, y) => badgeArcs.push({ x, y }) }, {
     get(target, key) {
       if (key in target) return target[key]
       return function () {}
@@ -44,9 +44,14 @@ function makeContext2d() {
 
 function createEnv(options = {}) {
   const faviconWrites = []
-  // Every addEventListener lands here: the badge re-arms on each settings
-  // reload, and a stacking listener is only visible by counting them.
+  const badgeArcs = []
   const listenerAdds = []
+  const listenerRemovals = []
+  const chimes = []
+  const pausedChimes = []
+  const storage = new Map()
+  const documentEvents = new EventTarget()
+  const windowEvents = new EventTarget()
   const baseHref = 'data:image/svg+xml;base64,BASE'
 
   const link = {
@@ -76,7 +81,7 @@ function createEnv(options = {}) {
         return {
           width: 0,
           height: 0,
-          getContext: () => makeContext2d(),
+          getContext: () => makeContext2d(badgeArcs),
           toDataURL: () => 'data:image/png;base64,FAKE',
         }
       }
@@ -85,21 +90,38 @@ function createEnv(options = {}) {
     querySelector(selector) {
       return String(selector).includes('icon') ? link : null
     },
-    addEventListener(type) {
+    addEventListener(type, listener) {
       listenerAdds.push('document:' + type)
+      documentEvents.addEventListener(type, listener)
     },
+    removeEventListener(type, listener) {
+      listenerRemovals.push('document:' + type)
+      documentEvents.removeEventListener(type, listener)
+    },
+    dispatchEvent: (event) => documentEvents.dispatchEvent(event),
   }
   link.parentNode = head
 
   const window = {
+    localStorage: {
+      getItem: (key) => storage.get(key) ?? null,
+      setItem: (key, value) => storage.set(key, String(value)),
+      removeItem: (key) => storage.delete(key),
+    },
     __ModuleLoader__: {
       load(mod) {
         window.__dshModule = mod
       },
     },
-    addEventListener(type) {
+    addEventListener(type, listener, options) {
       listenerAdds.push('window:' + type)
+      windowEvents.addEventListener(type, listener, typeof options === 'boolean' ? { capture: options } : options)
     },
+    removeEventListener(type, listener, options) {
+      listenerRemovals.push('window:' + type)
+      windowEvents.removeEventListener(type, listener, typeof options === 'boolean' ? { capture: options } : options)
+    },
+    dispatchEvent: (event) => windowEvents.dispatchEvent(event),
     // The browser half posts the asking flag to the host through this route.
     fetch(url, init) {
       window.fetchCalls.push({ url, body: init && init.body })
@@ -122,7 +144,11 @@ function createEnv(options = {}) {
       this.volume = 1
     }
     play() {
+      chimes.push(this.volume)
       return Promise.resolve()
+    }
+    pause() {
+      pausedChimes.push(this.volume)
     }
   }
 
@@ -132,7 +158,11 @@ function createEnv(options = {}) {
     Image: FakeImage,
     Audio: FakeAudio,
     faviconWrites,
+    badgeArcs,
     listenerAdds,
+    listenerRemovals,
+    chimes,
+    pausedChimes,
     baseHref,
     link,
   }
@@ -171,6 +201,7 @@ function createSessions() {
 }
 
 function makeCtx(sessions, extra) {
+  const disposers = []
   return {
     get(name) {
       if (name === 'sessions') return sessions
@@ -178,7 +209,12 @@ function makeCtx(sessions, extra) {
       return null
     },
     effect(fn) {
-      return fn()
+      const dispose = fn()
+      if (typeof dispose === 'function') disposers.push(dispose)
+      return dispose
+    },
+    dispose() {
+      while (disposers.length) disposers.pop()()
     },
   }
 }
@@ -249,6 +285,19 @@ test('clear resets both the count and the title', async () => {
 
   assert.equal(env.window.__DSH_BADGE__.getCount(), 0)
   assert.equal(env.document.title, 'DeepSeek Harness')
+  assert.equal(env.link.getAttribute('href'), env.baseHref)
+})
+
+test('each badge corner draws on the right and updates when the setting changes', async () => {
+  const { env, mod } = await loadClient()
+  mod.apply(makeCtx(createSessions()), { badgePosition: 'br' })
+  env.window.__DSH_BADGE__.setCount(1)
+  const bottomRight = env.badgeArcs.at(-1)
+  assert.ok(bottomRight.x > 32 && bottomRight.y > 32, JSON.stringify(bottomRight))
+
+  mod.apply(makeCtx(createSessions()), { badgePosition: 'tr' })
+  const topRight = env.badgeArcs.at(-1)
+  assert.ok(topRight.x > 32 && topRight.y < 32, JSON.stringify(topRight))
 })
 
 test('turns shorter than minTurnDurationMs stay silent', async () => {
@@ -352,8 +401,9 @@ function createSettingsStubs() {
     jsxs: (type, props) => ({ type, props }),
   }
 
-  // Minimal React surface: the card only needs useState outside a real renderer.
+  // Read the same snapshots that the real React card subscribes to.
   const react = {
+    useSyncExternalStore: (_subscribe, getSnapshot) => getSnapshot(),
     useState(initial) {
       let current = initial
       return [
@@ -462,8 +512,8 @@ test('registers a Plugins-page card when the Host serves the namespace', async (
   assert.equal(rendered.type, 'div')
   assert.equal(
     rendered.props.children.length,
-    9,
-    'colour, corner, sound, volume, duration, three toggles, footer',
+    10,
+    'colour, corner, sound, volume, duration, three toggles, timed mute, footer',
   )
 
   // The buttons must carry their label as children: jsx's third argument is the
@@ -507,6 +557,120 @@ test('registers a Plugins-page card when the Host serves the namespace', async (
   assert.equal(soundToggle[0].props.style.fontWeight, 600, 'the on pill is active by default')
 })
 
+function muteControls(stubs) {
+  const { registration, component } = stubs.calls.registrations.at(-1)
+  const card = component({ view: 'form', t: (key) => key, useBadgeCard: registration.inject().hooks.badgeCard })
+  const field = card.props.children[8]
+  const [label, group, status] = field.type(field.props).props.children
+  const [start, end] = group.props.children
+  return {
+    preview: card.props.children[2].props.children[1].props.children[1].props,
+    duration: label.props.children.at(-1).props,
+    start: start.props.children[0].props,
+    end: end?.props.children[0].props,
+    status: status.props.children,
+  }
+}
+
+test('timed mute keeps the count, persists through reapply, and resumes without a replay', async (t) => {
+  const stubs = createSettingsStubs()
+  const { env, mod } = await loadClient({ require: stubs.require })
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 100000 })
+  const sessions = createSessions()
+  const config = { minTurnDurationMs: 0, soundUrl: '/chime.ogg', errorSound: true }
+  const key = 'dsh-badge:mute-until'
+  mod.apply(makeSettingsCtx(sessions, stubs), config)
+  env.window.__DSH_BADGE__.sound('done')
+  const controls = muteControls(stubs)
+  assert.equal(controls.duration.value, '30')
+  assert.deepEqual([controls.duration.min, controls.duration.max], [1, 1440])
+  controls.start.onClick()
+  assert.equal(env.window.localStorage.getItem(key), String(100000 + 30 * 60000))
+  assert.equal(env.pausedChimes.length, 1)
+  assert.equal(muteControls(stubs).preview.disabled, true)
+  assert.match(muteControls(stubs).status, /^muteUntil /)
+
+  for (let index = 0; index < 80; index += 1) {
+    sessions.update('session-a', { running: true })
+    sessions.update('session-a', { running: false })
+    env.window.__DSH_BADGE__.sound('error')
+  }
+  assert.equal(env.window.__DSH_BADGE__.getCount(), 80)
+  assert.match(env.document.title, /^\(80\)/)
+  assert.equal(env.chimes.length, 1)
+  mod.apply(makeSettingsCtx(sessions, stubs), config)
+  assert.ok(muteControls(stubs).end)
+  t.mock.timers.tick(30 * 60000 - 1)
+  env.window.__DSH_BADGE__.sound('done')
+  assert.equal(env.chimes.length, 1)
+  t.mock.timers.tick(1)
+  assert.equal(muteControls(stubs).end, undefined)
+  assert.equal(env.window.localStorage.getItem(key), null)
+  assert.equal(env.chimes.length, 1)
+  env.window.__DSH_BADGE__.sound('done')
+  assert.equal(env.chimes.length, 2)
+  mod.apply(makeSettingsCtx(sessions, stubs), config)
+  assert.equal(muteControls(stubs).preview.disabled, false, 'the expired timer does not mute again')
+})
+
+test('a skipped timer clears after a clock jump, including after the clock rolls back', async (t) => {
+  const stubs = createSettingsStubs()
+  const { env, mod } = await loadClient({ require: stubs.require })
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 100000 })
+  const config = { soundUrl: '/chime.ogg' }
+  const mount = () => mod.apply(makeSettingsCtx(createSessions(), stubs), config)
+  mount()
+  muteControls(stubs).start.onClick()
+  t.mock.timers.setTime(100000 + 30 * 60000 + 10)
+  env.window.dispatchEvent(new Event('focus'))
+  assert.equal(muteControls(stubs).end, undefined)
+  t.mock.timers.setTime(110000)
+  mount()
+  env.window.__DSH_BADGE__.sound('done')
+  assert.equal(env.chimes.length, 1)
+})
+
+test('a peer mute cancels pending Web Audio and can be ended by the settings card', async (t) => {
+  const stubs = createSettingsStubs()
+  const { env, mod } = await loadClient({ require: stubs.require })
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 50000 })
+  const resumes = []
+  let notes = 0
+  env.window.AudioContext = class {
+    state = 'suspended'
+    currentTime = 0
+    resume() { return new Promise((resolve) => resumes.push(resolve)) }
+    createOscillator() {
+      return { frequency: {}, connect() {}, start() { notes += 1 }, stop() {} }
+    }
+    createGain() {
+      return { gain: { setValueAtTime() {}, exponentialRampToValueAtTime() {} }, connect() {} }
+    }
+  }
+  const key = 'dsh-badge:mute-until'
+  mod.apply(makeSettingsCtx(createSessions(), stubs), { minTurnDurationMs: 0 })
+  const api = env.window.__DSH_BADGE__
+  api.sound('done')
+  env.window.localStorage.setItem(key, 110000)
+  const event = new Event('storage')
+  Object.defineProperty(event, 'key', { value: key })
+  env.window.dispatchEvent(event)
+  api.sound('done')
+  assert.equal(resumes.length, 1)
+  const controls = muteControls(stubs)
+  controls.end.onClick()
+  assert.equal(env.window.localStorage.getItem(key), null)
+
+  api.sound('done')
+  assert.equal(resumes.length, 2)
+  resumes[0]()
+  await Promise.resolve()
+  assert.equal(notes, 0)
+  resumes[1]()
+  await Promise.resolve()
+  assert.equal(notes, 3, 'the fresh post-mute chime uses the configured rise tone')
+})
+
 test('turning the badge off puts the original icon back', async () => {
   const { env, mod } = await loadClient()
   const sessions = createSessions()
@@ -518,7 +682,6 @@ test('turning the badge off puts the original icon back', async () => {
 
   // A settings write re-applies the plugin with the new config.
   mod.apply(makeCtx(createSessions()), { minTurnDurationMs: 0, badge: false })
-  env.window.__DSH_BADGE__.clear()
 
   assert.equal(env.faviconWrites.length, 2, 'the badge is taken off the icon')
   assert.equal(env.faviconWrites[1], 'data:image/svg+xml;base64,BASE')
@@ -529,11 +692,17 @@ test('a pending question switches the badge to a question mark', async () => {
   const sessions = createSessions()
   const ui = createUiSession()
   mod.apply(makeCtx(sessions, { uiSession: ui }), { minTurnDurationMs: 0 })
+  await Promise.resolve()
 
   // The real status map, which is where a question actually shows up.
   ui.set('session-a', { running: true, pendingInteraction: { kind: 'question' } })
   assert.equal(env.document.title, '(?) DeepSeek Harness')
   assert.equal(env.faviconWrites.length, 1)
+  await Promise.resolve()
+
+  // Session metadata can refresh while the question stays open in uiSession.
+  sessions.update('session-a', { title: '新标题' })
+  assert.equal(env.document.title, '(?) DeepSeek Harness')
 
   // Answering puts the tab back to the plain title, with no count invented.
   ui.set('session-a', { running: true, pendingInteraction: undefined })
@@ -546,10 +715,84 @@ test('a pending question switches the badge to a question mark', async () => {
   // The host cannot see a question card, so the flag is posted to it: once at
   // startup (clearing anything left from a previous page), then on each change.
   assert.deepEqual(
-    env.window.fetchCalls.map((call) => call.body),
-    ['{"asking":false}', '{"asking":true}', '{"asking":false}'],
+    env.window.fetchCalls.map((call) => JSON.parse(call.body).asking),
+    [false, true, false],
   )
   assert.match(env.window.fetchCalls[1].url, /dsh-badge\/api\/asking$/)
+})
+
+test('waiting updates are sent in order and retry a failed delivery', async (t) => {
+  const { env, mod } = await loadClient()
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const requests = []
+  env.window.fetch = (_url, { body }) => new Promise((resolve, reject) => {
+    requests.push({ ...JSON.parse(body), resolve, reject })
+  })
+  const ui = createUiSession()
+  const ctx = makeCtx(createSessions(), { uiSession: ui })
+  mod.apply(ctx)
+  ui.set('session-a', { pendingInteraction: { kind: 'question' } })
+  assert.deepEqual(requests.map((request) => request.asking), [false])
+
+  requests[0].resolve({ ok: true })
+  await Promise.resolve()
+  assert.deepEqual(requests.map((request) => request.asking), [false, true])
+  requests[1].reject(new Error('transient network failure'))
+  await Promise.resolve()
+  t.mock.timers.tick(1000)
+  assert.deepEqual(requests.map((request) => request.asking), [false, true, true])
+
+  ui.set('session-a', undefined)
+  assert.equal(requests.length, 3, 'wait for the pending request before clearing')
+  requests[2].resolve({ ok: true })
+  await Promise.resolve()
+  assert.deepEqual(requests.map((request) => request.asking), [false, true, true, false])
+  assert.equal(new Set(requests.map((request) => request.source)).size, 1)
+  requests[3].resolve({ ok: true })
+  ctx.dispose()
+})
+
+test('the current uiSession pending map takes priority over a legacy session row', async () => {
+  const { env, mod } = await loadClient()
+  const sessions = createSessions()
+  const pending = new Map([['session-a', { kind: 'question' }]])
+  let refresh
+  const uiSession = {
+    pendingInteractions: {
+      getSnapshot: () => pending,
+      subscribe(listener) {
+        refresh = listener
+        return () => {}
+      },
+    },
+  }
+
+  mod.apply(makeCtx(sessions, { uiSession }), { minTurnDurationMs: 0 })
+  assert.match(env.document.title, /^\(\?\)/)
+  sessions.update('session-a', { pendingInteraction: { kind: 'question' } })
+  pending.clear()
+  refresh()
+  assert.equal(env.document.title, 'DeepSeek Harness')
+})
+
+test('the focus-clear delay requires the page to remain visible', async (t) => {
+  const { env, mod } = await loadClient()
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  mod.apply(makeCtx(createSessions()), { clearOnFocus: true })
+  const api = env.window.__DSH_BADGE__
+  api.setCount(3)
+
+  env.document.dispatchEvent(new Event('visibilitychange'))
+  t.mock.timers.tick(600)
+  env.document.visibilityState = 'hidden'
+  env.document.dispatchEvent(new Event('visibilitychange'))
+  t.mock.timers.tick(1200)
+  assert.equal(api.getCount(), 3)
+
+  env.document.visibilityState = 'visible'
+  env.window.dispatchEvent(new Event('focus'))
+  t.mock.timers.tick(1500)
+  assert.equal(api.getCount(), 0)
 })
 
 test('a title the app owns keeps its own count', async () => {
@@ -564,6 +807,66 @@ test('a title the app owns keeps its own count', async () => {
   sessions.update('session-a', { running: false })
 
   assert.equal(env.document.title, '(1) (2) 我的会话')
+})
+
+test('the unread prefix follows a title update by the app', async (t) => {
+  const { env, mod } = await loadClient()
+  const listeners = []
+  const previous = globalThis.MutationObserver
+  globalThis.MutationObserver = class {
+    constructor(listener) {
+      listeners.push(listener)
+    }
+    observe() {}
+    disconnect() {}
+  }
+  t.after(() => { globalThis.MutationObserver = previous })
+  mod.apply(makeCtx(createSessions()), { sound: false })
+  env.window.__DSH_BADGE__.setCount(2)
+
+  env.document.title = '下一条会话'
+  for (const listener of listeners) listener()
+  assert.equal(env.document.title, '(2) 下一条会话')
+  env.window.__DSH_BADGE__.clear()
+  assert.equal(env.document.title, '下一条会话')
+})
+
+test('a failed turn can play the error chime and counts once', async () => {
+  const { env, mod } = await loadClient()
+  env.window.AudioContext = class {
+    state = 'running'
+    currentTime = 0
+    createOscillator() {
+      return { frequency: {}, connect() {}, start() {}, stop() {} }
+    }
+    createGain() {
+      return { gain: { setValueAtTime() {}, exponentialRampToValueAtTime() {} }, connect() {} }
+    }
+  }
+  const sessions = createSessions()
+  const errorListeners = []
+  const remote = {
+    $on(event, listener) {
+      assert.equal(event, 'api-session/error')
+      errorListeners.push(listener)
+      return () => {}
+    },
+  }
+  const ctx = makeCtx(sessions, { remote })
+  ctx.inject = (names, apply) => { if (names.includes('remote')) apply(ctx) }
+  mod.apply(ctx, { minTurnDurationMs: 0, errorSound: true })
+
+  sessions.update('session-a', { running: true })
+  for (const listener of errorListeners) listener('session-a', 'failed')
+  sessions.update('session-a', { running: false })
+
+  const api = env.window.__DSH_BADGE__
+  assert.equal(api.getCount(), 1)
+  assert.equal(api.lastChime().kind, 'error')
+
+  sessions.update('session-a', { running: true })
+  sessions.update('session-a', { running: false })
+  assert.equal(api.lastChime().kind, 'done', 'a later turn starts with a fresh status')
 })
 
 test('unwraps volatile references handed over by the loader', async () => {
@@ -600,8 +903,12 @@ test('adopts accepted settings values the bundle cannot carry', async () => {
   assert.equal(env.window.__DSH_BADGE__.config.badgeColor, '#8b5cf6')
 
   stubs.accepted.volume = 0.2
+  stubs.accepted.sound = false
+  stubs.accepted.clearOnFocus = false
   for (const listener of stubs.scopeSubscribers) listener()
   assert.equal(env.window.__DSH_BADGE__.config.volume, 0.2)
+  assert.equal(env.window.__DSH_BADGE__.config.sound, false)
+  assert.equal(env.window.__DSH_BADGE__.config.clearOnFocus, false)
 })
 
 test('a missing configForms service never breaks the badge', async () => {
@@ -745,18 +1052,81 @@ test('a store that throws during subscribe never fails apply', async () => {
 
 /* ------------------------------------------------------------- reload leaks */
 
-test('a settings reload does not stack window listeners', async () => {
+test('reloading releases the old listeners and disabling restores the page', async () => {
   const { env, mod } = await loadClient()
 
-  mod.apply(makeCtx(createSessions()), { minTurnDurationMs: 0 })
+  const first = makeCtx(createSessions())
+  mod.apply(first, { minTurnDurationMs: 0 })
   const afterFirst = env.listenerAdds.length
   assert.ok(afterFirst > 0, 'the audio and auto-clear listeners are armed once')
 
-  // A settings write re-applies the plugin with a fresh context. These
-  // listeners belong to window/document and outlive the fiber, so a second
-  // apply must not add another pair.
-  mod.apply(makeCtx(createSessions()), { minTurnDurationMs: 0 })
-  mod.apply(makeCtx(createSessions()), { minTurnDurationMs: 0 })
+  env.window.__DSH_BADGE__.setCount(2)
+  first.dispose()
+  assert.equal(env.document.title, 'DeepSeek Harness')
+  assert.equal(env.link.getAttribute('href'), env.baseHref)
+  assert.equal(env.window.__DSH_BADGE__, undefined)
+  assert.equal(env.listenerRemovals.length, afterFirst)
 
-  assert.deepEqual(env.listenerAdds, env.listenerAdds.slice(0, afterFirst), 'no listener added on reload')
+  mod.apply(makeCtx(createSessions()), { minTurnDurationMs: 0 })
+  mod.apply(makeCtx(createSessions()), { minTurnDurationMs: 0 })
+  assert.equal(env.listenerAdds.length - env.listenerRemovals.length, afterFirst)
+  assert.equal(env.window.__DSH_BADGE__.getCount(), 2)
+  mod.apply(makeCtx(createSessions()), { enabled: false })
+  assert.equal(env.listenerAdds.length, env.listenerRemovals.length)
+  assert.equal(env.window.__DSH_BADGE__, undefined)
+})
+
+test('partial snapshots and reloads preserve the measured run duration', async (t) => {
+  const { env, mod } = await loadClient()
+  t.mock.timers.enable({ apis: ['Date'] })
+  const row = { running: true }
+  let snapshot = { ids: ['new'], byId: { new: row } }
+  let publish
+  const sessions = { list: {
+    getSnapshot: () => snapshot,
+    subscribe(listener) {
+      publish = listener
+      return () => {}
+    },
+  } }
+  const first = makeCtx(sessions)
+  mod.apply(first)
+  t.mock.timers.tick(1)
+  first.dispose()
+  mod.apply(makeCtx(sessions))
+  row.running = false
+  publish()
+  assert.equal(env.window.__DSH_BADGE__.getCount(), 0)
+
+  row.running = true
+  publish()
+  const complete = snapshot
+  snapshot = { ids: complete.ids }
+  publish()
+  t.mock.timers.tick(2000)
+  row.running = false
+  snapshot = complete
+  publish()
+  assert.equal(env.window.__DSH_BADGE__.getCount(), 1)
+})
+
+test('a completion burst counts every turn and paints and sounds once', async () => {
+  const { env, mod } = await loadClient()
+  const ids = Array.from({ length: 2000 }, (_, index) => 'session-' + index)
+  const byId = Object.fromEntries(ids.map((id) => [id, { running: true }]))
+  let publish
+  const sessions = { list: {
+    getSnapshot: () => ({ ids, byId }),
+    subscribe(listener) {
+      publish = listener
+      return () => {}
+    },
+  } }
+  mod.apply(makeCtx(sessions), { minTurnDurationMs: 0, soundUrl: 'demo-chime' })
+  for (const id of ids) byId[id].running = false
+  publish()
+  publish()
+  assert.equal(env.window.__DSH_BADGE__.getCount(), 2000)
+  assert.equal(env.faviconWrites.length, 1)
+  assert.equal(env.chimes.length, 1)
 })

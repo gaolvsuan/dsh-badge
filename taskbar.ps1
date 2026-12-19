@@ -5,11 +5,13 @@
 # process draw that overlay through ITaskbarList3 as long as it has the HWND,
 # which is what this script does.
 #
-# Protocol: one command per line on stdin, one state line per command on stdout.
+# Protocol: line-based commands on stdin and state reports on stdout.
+#   sync <completed> <acknowledged> <asking>  restore the host's current state
 #   add          increment the count and redraw the overlay
 #   ask          show a question mark instead of the count, until askoff
 #   askoff       drop the question mark and fall back to the count
-#   tick         clear the overlay when the window has just come to the foreground
+#   tick         clear the count when the window has just come to the foreground
+#   tick keep-count  redraw when a window appears and preserve the unread count
 #   clear        drop the count and remove the overlay
 #   color <hex>  change the disc colour and redraw a visible overlay
 #   quit         clear and exit
@@ -80,12 +82,13 @@ public static class Native
 
 Add-Type -AssemblyName System.Drawing
 
-$script:count = 0
+$script:completed = 0L
+$script:acknowledged = 0L
 $script:ask = $false
 $script:hwnd = [IntPtr]::Zero
+$script:paintedWindow = [IntPtr]::Zero
 $script:icon = [IntPtr]::Zero
 $script:wasForeground = $false
-$script:seenTick = $false
 $script:beats = 0
 
 # The disc colour comes from the plugin config; a malformed value falls back to
@@ -163,69 +166,73 @@ function New-BadgeIcon([string]$text) {
 }
 
 function Publish {
-    param([int]$Value)
+    $count = $script:completed - $script:acknowledged
+    $visible = $count -gt 0 -or $script:ask
 
     $window = Get-TargetWindow
     if ($window -eq [IntPtr]::Zero) {
-        Write-Output "state=no-window count=$script:count"
+        $script:paintedWindow = [IntPtr]::Zero
+        Write-Output "state=no-window count=$count asking=$([int]$script:ask)"
         return
     }
 
-    if ($Value -le 0) {
+    if (-not $visible) {
         if ($script:icon -ne [IntPtr]::Zero) {
             [Native]::SetOverlay($window, [IntPtr]::Zero, '')
             [void][Native]::DestroyIcon($script:icon)
             $script:icon = [IntPtr]::Zero
         }
+        $script:paintedWindow = [IntPtr]::Zero
         Write-Output "state=cleared count=0 hwnd=$window"
         return
     }
 
-    if ($Value -eq 1 -and $script:ask) {
-        $next = New-BadgeIcon -text '?'
-        [Native]::SetOverlay($window, $next, 'question')
-        if ($script:icon -ne [IntPtr]::Zero) { [void][Native]::DestroyIcon($script:icon) }
-        $script:icon = $next
-        Write-Output "state=asked hwnd=$window"
-        return
-    }
-
-    $label = if ($Value -gt 99) { '99' } else { [string]$Value }
+    $label = if ($script:ask) { '?' } elseif ($count -gt 99) { '99' } else { [string]$count }
+    $description = if ($script:ask) { 'question' } else { [string]$count }
     $next = New-BadgeIcon -text $label
-    [Native]::SetOverlay($window, $next, [string]$Value)
+    try {
+        [Native]::SetOverlay($window, $next, $description)
+    } catch {
+        [void][Native]::DestroyIcon($next)
+        throw
+    }
     if ($script:icon -ne [IntPtr]::Zero) { [void][Native]::DestroyIcon($script:icon) }
     $script:icon = $next
-    Write-Output "state=shown count=$Value hwnd=$window"
+    if ($script:paintedWindow -ne $window) {
+        $script:wasForeground = [Native]::GetForegroundWindow() -eq $window
+        $script:paintedWindow = $window
+    }
+    if ($script:ask) { Write-Output "state=asked hwnd=$window count=$count" }
+    else { Write-Output "state=shown count=$count hwnd=$window" }
 }
 
-function Sync-Foreground {
-    # Nothing on screen means nothing to clear, and this runs on every beat.
-    if ($script:count -le 0 -and -not $script:ask) { return }
+function Sync-Foreground([bool]$ClearOnFocus = $true) {
+    $hasUnread = $script:completed -gt $script:acknowledged
+    if (-not $hasUnread -and -not $script:ask) { return }
 
     $window = Get-TargetWindow
     if ($window -eq [IntPtr]::Zero) {
-        $script:wasForeground = $false
+        $script:paintedWindow = [IntPtr]::Zero
         return
     }
+    if ($script:paintedWindow -ne $window) {
+        Publish
+        return
+    }
+
     $foreground = [Native]::GetForegroundWindow() -eq $window
-
-    # The first tick only records where we start. Without this, a turn that
-    # ends while the window is already in front would clear its own badge on
-    # the very next tick and the user would never see it.
-    if (-not $script:seenTick) {
-        $script:seenTick = $true
-        $script:wasForeground = $foreground
-        return
-    }
-
-    if ($foreground -and -not $script:wasForeground) {
-        if ($script:count -gt 0 -or $script:ask) {
-            $script:count = 0
-            $script:ask = $false
-            Publish -Value 0
-        }
+    if ($ClearOnFocus -and $foreground -and -not $script:wasForeground -and $hasUnread) {
+        $script:acknowledged = $script:completed
+        Write-Output "state=acknowledged through=$script:acknowledged"
+        Publish
     }
     $script:wasForeground = $foreground
+}
+
+function Clear-Badge {
+    $script:acknowledged = $script:completed
+    $script:ask = $false
+    Publish
 }
 
 Write-Output "state=ready pid=$PID"
@@ -238,8 +245,7 @@ while ($true) {
     # command rather than on every beat.
     $script:beats++
     if ($script:beats % 10 -eq 0 -and -not (Test-ParentAlive)) {
-        $script:count = 0
-        Publish -Value 0
+        Clear-Badge
         Write-Output 'state=parent-gone'
         exit 0
     }
@@ -247,49 +253,55 @@ while ($true) {
     $command = $line.Trim()
     $lower = $command.ToLowerInvariant()
 
-    if ($lower.StartsWith('color ')) {
-        $script:badgeRgb = Get-BadgeRgb $command.Substring(6)
-        if ($script:count -gt 0 -or $script:ask) { Publish -Value 1 }
-        else { Write-Output 'state=color-only' }
-        [Console]::Out.Flush()
-        continue
-    }
-
     try {
-    switch ($lower) {
-        'add' {
-            $script:count++
-            Publish -Value $script:count
+        switch ($lower) {
+            { $_.StartsWith('sync ') } {
+                if ($lower -notmatch '^sync (\d+) (\d+) ([01])$') { break }
+                $incomingCompleted = [long]$Matches[1]
+                $incomingAcknowledged = [long]$Matches[2]
+                if ($incomingAcknowledged -gt $incomingCompleted -or $incomingCompleted -lt $script:completed) { break }
+                $script:completed = $incomingCompleted
+                $script:acknowledged = [Math]::Max($incomingAcknowledged, $script:acknowledged)
+                $script:ask = $Matches[3] -eq '1'
+                Publish
+            }
+            { $_.StartsWith('color ') } {
+                $script:badgeRgb = Get-BadgeRgb $command.Substring(6)
+                if ($script:completed -gt $script:acknowledged -or $script:ask) { Publish }
+                else { Write-Output 'state=color-only' }
+            }
+            'add' {
+                $script:completed++
+                Publish
+            }
+            'ask' {
+                $script:ask = $true
+                Publish
+            }
+            'askoff' {
+                if (-not $script:ask) { Write-Output 'state=no-ask'; break }
+                $script:ask = $false
+                Publish
+            }
+            'tick' {
+                Sync-Foreground
+            }
+            'tick keep-count' {
+                Sync-Foreground -ClearOnFocus $false
+            }
+            'clear' {
+                Clear-Badge
+            }
+            'quit' {
+                Clear-Badge
+                Write-Output 'state=bye'
+                exit 0
+            }
+            '' { }
+            default {
+                Write-Output 'state=unknown-command'
+            }
         }
-        'ask' {
-            $script:ask = $true
-            Publish -Value 1
-        }
-        'askoff' {
-            if (-not $script:ask) { Write-Output 'state=no-ask'; break }
-            $script:ask = $false
-            Publish -Value $script:count
-        }
-        'tick' {
-            Sync-Foreground
-        }
-        'clear' {
-            $script:count = 0
-            $script:ask = $false
-            Publish -Value 0
-        }
-        'quit' {
-            $script:count = 0
-            $script:ask = $false
-            Publish -Value 0
-            Write-Output 'state=bye'
-            exit 0
-        }
-        '' { }
-        default {
-            Write-Output "state=unknown-command"
-        }
-    }
     } catch {
         # A drawing or window error must not take the helper down: the next
         # command can still succeed, and a dead helper loses the overlay.
@@ -299,5 +311,4 @@ while ($true) {
 }
 
 # stdin closed: the host went away, drop the overlay so nothing is left behind.
-$script:count = 0
-try { Publish -Value 0 } catch { }
+try { Clear-Badge } catch { }

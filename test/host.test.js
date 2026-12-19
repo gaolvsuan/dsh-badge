@@ -8,6 +8,11 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 const here = path.dirname(fileURLToPath(import.meta.url))
 const indexPath = path.join(here, '..', 'index.js')
 
+// Exercise the helper's real PowerShell protocol without a live DSH window.
+function applyIsolated(mod, ctx, config) {
+  mod.apply(ctx, { ...config, desktopBadgeWindow: `dsh-badge-test-${process.pid}` })
+}
+
 function createCtx() {
   const handlers = new Map()
   const disposers = []
@@ -54,6 +59,14 @@ async function waitFor(predicate, timeoutMs) {
   return predicate()
 }
 
+test('the sound and focus-clear switches are writable by the settings form', async () => {
+  const { Config } = await import(pathToFileURL(indexPath).href)
+  for (const key of ['sound', 'clearOnFocus']) {
+    assert.equal(Config.dict[key].meta.volatile, true, key)
+    assert.equal(Config.dict[key].meta.default, true, key)
+  }
+})
+
 test('a finished turn reaches the taskbar helper', { skip: process.platform !== 'win32' }, async (t) => {
   let mod
   try {
@@ -69,7 +82,7 @@ test('a finished turn reaches the taskbar helper', { skip: process.platform !== 
   const ctx = createCtx()
   const agent = {}
 
-  mod.apply(ctx, {
+  applyIsolated(mod, ctx, {
     minTurnDurationMs: 0,
     debugLog: logPath,
     desktopBadgeClearOnFocus: false,
@@ -83,13 +96,13 @@ test('a finished turn reaches the taskbar helper', { skip: process.platform !== 
 
     const shown = await waitFor(() => {
       try {
-        return fs.readFileSync(logPath, 'utf8').includes('state=shown count=1')
+        return fs.readFileSync(logPath, 'utf8').includes('state=no-window count=1 asking=0')
       } catch {
         return false
       }
     }, 20_000)
 
-    assert.ok(shown, `helper never reported a painted badge; log:\n${readLog(logPath)}`)
+    assert.ok(shown, `helper never accepted the completed turn; log:\n${readLog(logPath)}`)
     assert.ok(
       readLog(logPath).includes('helper-spawn badgeColor=#3b82f6'),
       `helper started without the configured colour; log:\n${readLog(logPath)}`,
@@ -100,7 +113,7 @@ test('a finished turn reaches the taskbar helper', { skip: process.platform !== 
   }
 })
 
-test('turns shorter than minTurnDurationMs never reach the helper', { skip: process.platform !== 'win32' }, async (t) => {
+test('short successful and failed turns stay below the taskbar threshold', { skip: process.platform !== 'win32' }, async (t) => {
   let mod
   try {
     mod = await import(pathToFileURL(indexPath).href)
@@ -115,7 +128,7 @@ test('turns shorter than minTurnDurationMs never reach the helper', { skip: proc
   const ctx = createCtx()
   const agent = {}
 
-  mod.apply(ctx, {
+  applyIsolated(mod, ctx, {
     minTurnDurationMs: 60_000,
     debugLog: logPath,
     desktopBadgeClearOnFocus: false,
@@ -124,9 +137,12 @@ test('turns shorter than minTurnDurationMs never reach the helper', { skip: proc
   try {
     ctx.emit('agent/status', { agent, status: 'running' })
     ctx.emit('agent/status', { agent, status: 'idle' })
+    ctx.emit('agent/status', { agent, status: 'running' })
+    ctx.emit('agent/error', { agent, error: new Error('failed immediately') })
+    ctx.emit('agent/status', { agent, status: 'idle' })
 
     await new Promise((resolve) => setTimeout(resolve, 3000))
-    assert.ok(!readLog(logPath).includes('state=shown'), 'short turn must stay quiet')
+    assert.ok(!readLog(logPath).includes('helper-spawn'), 'short turns must stay quiet')
   } finally {
     ctx.dispose()
     fs.rmSync(logPath, { force: true })
@@ -149,7 +165,7 @@ test('subagent turns never raise the taskbar badge', { skip: process.platform !=
   // An Agent Team teammate has no origin: the header carries parentSession.
   const teammate = { session: { header: { parentSession: 'session-49afb6c6', delegationDepth: 1 } } }
 
-  mod.apply(ctx, {
+  applyIsolated(mod, ctx, {
     minTurnDurationMs: 0,
     debugLog: logPath,
     desktopBadgeClearOnFocus: false,
@@ -162,7 +178,7 @@ test('subagent turns never raise the taskbar badge', { skip: process.platform !=
     ctx.emit('agent/status', { agent: teammate, status: 'idle' })
 
     await new Promise((resolve) => setTimeout(resolve, 2500))
-    assert.ok(!readLog(logPath).includes('state=shown'), 'a child turn must not paint a badge')
+    assert.ok(!readLog(logPath).includes('helper-spawn'), 'a child turn must not start the helper')
   } finally {
     ctx.dispose()
     fs.rmSync(logPath, { force: true })
@@ -185,7 +201,7 @@ test('a colour change reaches a running helper without a reload', { skip: proces
   const agent = {}
   let colour = '#3b82f6'
 
-  mod.apply(ctx, {
+  applyIsolated(mod, ctx, {
     minTurnDurationMs: 0,
     debugLog: logPath,
     desktopBadgeClearOnFocus: false,
@@ -195,13 +211,15 @@ test('a colour change reaches a running helper without a reload', { skip: proces
   try {
     ctx.emit('agent/status', { agent, status: 'running' })
     ctx.emit('agent/status', { agent, status: 'idle' })
+    ctx.emit('agent/status', { agent, status: 'running' })
+    ctx.emit('agent/status', { agent, status: 'idle' })
 
-    const painted = await waitFor(() => readLog(logPath).includes('state=shown count=1'), 20_000)
-    assert.ok(painted, `helper never painted; log:\n${readLog(logPath)}`)
+    const painted = await waitFor(() => readLog(logPath).includes('state=no-window count=2 asking=0'), 20_000)
+    assert.ok(painted, `helper never received the count; log:\n${readLog(logPath)}`)
 
     colour = '#10b981'
     const repainted = await waitFor(
-      () => (readLog(logPath).match(/state=shown count=1/g) || []).length >= 2,
+      () => (readLog(logPath).match(/state=no-window count=2 asking=0/g) || []).length >= 2,
       8_000,
     )
     assert.ok(repainted, `helper never repainted after the colour changed; log:\n${readLog(logPath)}`)
@@ -224,7 +242,7 @@ test('the taskbar switch off never spawns a helper', { skip: process.platform !=
   fs.rmSync(logPath, { force: true })
 
   const ctx = createCtx()
-  mod.apply(ctx, {
+  applyIsolated(mod, ctx, {
     minTurnDurationMs: 0,
     desktopBadge: false,
     debugLog: logPath,
@@ -239,7 +257,7 @@ test('the taskbar switch off never spawns a helper', { skip: process.platform !=
     await new Promise((resolve) => setTimeout(resolve, 2500))
     const log = readLog(logPath)
     assert.ok(!log.includes('helper-spawn'), 'no helper may be spawned while the switch is off')
-    assert.ok(!log.includes('state=shown'), 'nothing may be painted while the switch is off')
+    assert.ok(!log.includes('state=no-window'), 'the helper must receive no badge while the switch is off')
   } finally {
     ctx.dispose()
     fs.rmSync(logPath, { force: true })
@@ -261,7 +279,7 @@ test('switching the taskbar badge off stops a running helper', { skip: process.p
   // A volatile reference: the switch reports its accepted value as it changes.
   let switchOn = true
   const ctx = createCtx()
-  mod.apply(ctx, {
+  applyIsolated(mod, ctx, {
     minTurnDurationMs: 0,
     desktopBadge: { get: () => switchOn },
     debugLog: logPath,
@@ -273,8 +291,8 @@ test('switching the taskbar badge off stops a running helper', { skip: process.p
     ctx.emit('agent/status', { agent, status: 'running' })
     ctx.emit('agent/status', { agent, status: 'idle' })
 
-    const painted = await waitFor(() => readLog(logPath).includes('state=shown'), 8_000)
-    assert.ok(painted, `the badge never painted; log:\n${readLog(logPath)}`)
+    const painted = await waitFor(() => readLog(logPath).includes('state=no-window count=1 asking=0'), 8_000)
+    assert.ok(painted, `the helper never received the badge; log:\n${readLog(logPath)}`)
 
     switchOn = false
     const quit = await waitFor(() => readLog(logPath).includes('state=bye'), 8_000)
@@ -285,7 +303,7 @@ test('switching the taskbar badge off stops a running helper', { skip: process.p
   }
 })
 
-test('a blocked turn asks on the taskbar', { skip: process.platform !== 'win32' }, async (t) => {
+test('the taskbar keeps showing a question while other turns finish', { skip: process.platform !== 'win32' }, async (t) => {
   let mod
   try {
     mod = await import(pathToFileURL(indexPath).href)
@@ -298,7 +316,7 @@ test('a blocked turn asks on the taskbar', { skip: process.platform !== 'win32' 
   fs.rmSync(logPath, { force: true })
 
   const ctx = createCtx()
-  mod.apply(ctx, {
+  applyIsolated(mod, ctx, {
     minTurnDurationMs: 0,
     debugLog: logPath,
     desktopBadgeClearOnFocus: false,
@@ -312,20 +330,34 @@ test('a blocked turn asks on the taskbar', { skip: process.platform !== 'win32' 
     // The host publishes a waiting turn as a session event, not a status.
     ctx.emit('session/event', session, { type: 'approval/asked' })
 
-    const asked = await waitFor(() => readLog(logPath).includes('state=asked'), 8_000)
-    assert.ok(asked, `the taskbar never showed the question mark; log:\n${readLog(logPath)}`)
+    const asked = await waitFor(() => readLog(logPath).includes('state=no-window count=0 asking=1'), 8_000)
+    assert.ok(asked, `the helper never received the question; log:\n${readLog(logPath)}`)
 
-    // Answering closes the event: the mark has to go away on its own.
+    const otherAgent = {}
+    ctx.emit('agent/status', { agent: otherAgent, status: 'running' })
+    ctx.emit('agent/status', { agent: otherAgent, status: 'idle' })
+    ctx.emit('agent/status', { agent: otherAgent, status: 'running' })
+    ctx.emit('agent/error', { agent: otherAgent, error: new Error('a failed turn') })
+    ctx.emit('agent/status', { agent: otherAgent, status: 'idle' })
+
+    const countedBehindQuestion = await waitFor(
+      () => /state=no-window count=2 asking=1\b/.test(readLog(logPath)),
+      8_000,
+    )
+    assert.ok(countedBehindQuestion, readLog(logPath))
+    assert.ok(!readLog(logPath).includes('state=no-window count=2 asking=0'), 'the number must wait for the answer')
+
+    // Acknowledge the approval after both turns have completed.
     ctx.emit('session/event', session, { type: 'approval/decided' })
-    const cleared = await waitFor(() => readLog(logPath).includes('state=cleared'), 8_000)
-    assert.ok(cleared, `the question mark stayed after the answer; log:\n${readLog(logPath)}`)
+    const restored = await waitFor(() => readLog(logPath).includes('state=no-window count=2 asking=0'), 8_000)
+    assert.ok(restored, `the helper never restored the count; log:\n${readLog(logPath)}`)
   } finally {
     ctx.dispose()
     fs.rmSync(logPath, { force: true })
   }
 })
 
-test('the browser can ask the taskbar for a question mark', { skip: process.platform !== 'win32' }, async (t) => {
+test('one browser clearing its question does not clear another browser', { skip: process.platform !== 'win32' }, async (t) => {
   let mod
   try {
     mod = await import(pathToFileURL(indexPath).href)
@@ -338,7 +370,7 @@ test('the browser can ask the taskbar for a question mark', { skip: process.plat
   fs.rmSync(logPath, { force: true })
 
   const ctx = createCtx()
-  mod.apply(ctx, {
+  applyIsolated(mod, ctx, {
     minTurnDurationMs: 0,
     debugLog: logPath,
     desktopBadgeClearOnFocus: false,
@@ -365,13 +397,20 @@ test('the browser can ask the taskbar for a question mark', { skip: process.plat
       return res
     }
 
-    assert.equal(post('{"asking":true}').status, 204)
-    const asked = await waitFor(() => readLog(logPath).includes('state=asked'), 8_000)
+    assert.equal(post('{"asking":true,"source":"first"}').status, 204)
+    const asked = await waitFor(() => readLog(logPath).includes('state=no-window count=0 asking=1'), 8_000)
     assert.ok(asked, `the bridge never reached the helper; log:\n${readLog(logPath)}`)
 
-    post('{"asking":false}')
-    const cleared = await waitFor(() => readLog(logPath).includes('state=cleared'), 8_000)
-    assert.ok(cleared, `the question mark stayed after the answer; log:\n${readLog(logPath)}`)
+    post('{"asking":false,"source":"second"}')
+    const agent = {}
+    ctx.emit('agent/status', { agent, status: 'running' })
+    ctx.emit('agent/status', { agent, status: 'idle' })
+    const retained = await waitFor(() => /state=no-window count=1 asking=1\b/.test(readLog(logPath)), 8_000)
+    assert.ok(retained, readLog(logPath))
+
+    post('{"asking":false,"source":"first"}')
+    const restored = await waitFor(() => readLog(logPath).includes('state=no-window count=1 asking=0'), 8_000)
+    assert.ok(restored, readLog(logPath))
 
     // Anything that is not this machine's own browser is refused.
     const listeners = {}

@@ -13,8 +13,8 @@ The same red corner badge ChatGPT puts on its tab, for DeepSeek Harness: the unr
 - A badge on the tab icon showing the unread turn count (`99+` past 99)
 - The title becomes `(3) DeepSeek Harness`
 - When the model stops to ask something, the badge turns into an amber question mark and the title into `(?) DeepSeek Harness`, back to the count once answered
-- On Windows the taskbar button gets the same numeric badge or question mark, cleared when the window returns to the foreground
-- A chime when a turn finishes, three tones to choose from, with an optional lower alert for failed turns
+- On Windows, returning to the foreground clears the taskbar's unread count. A pending question keeps its question mark
+- A chime when a turn finishes, with an optional lower alert for failures. Multiple completions in the same session-list update play a single chime and each count as unread
 - The count clears about 1.2 seconds after the tab becomes visible again
 
 The tone is synthesised with Web Audio, so the plugin ships no audio files. The badge is drawn on a canvas and swapped into `<link rel="icon">`, keeping the site's own icon underneath.
@@ -84,7 +84,7 @@ Override the defaults in the profile's `cordis.patch.yml`. Both `id` and `name` 
 | `errorSound` | `false` | Lower alert when a turn fails |
 | `desktopBadge` | `true` | Windows only: draw the count on the taskbar button |
 | `desktopBadgeWindow` | `DeepSeek Harness` | Process name whose window carries the taskbar button |
-| `desktopBadgeClearOnFocus` | `true` | Clear the taskbar badge when the window returns to the foreground |
+| `desktopBadgeClearOnFocus` | `true` | Clear the unread taskbar count when the window returns to the foreground |
 | `debugLog` | `''` | A file path; the plugin appends one line per load, which tells "never mounted" apart from "browser did not draw it" |
 
 ## Settings page
@@ -97,6 +97,7 @@ Settings → **Plugin manager** → open the `dsh-badge` bundle, and the form is
 - **Volume**: a 0–100% slider
 - **Minimum turn length**: a number input, one second by default
 - **Switches**: chime, taskbar badge, clear on focus — one on/off each
+- **Timed mute**. Choose 1–1440 minutes and select “Start mute.” Chimes resume automatically, or you can end or restart the timer. Unread badges keep counting and previews pause during the mute. Tabs on the same deployment share the timer in this browser.
 
 Changes apply immediately and are written to the Host settings document after a short pause. There is no save button; the footer shows "Saved automatically" or "Saving…", and offers a retry when the write is rejected.
 
@@ -133,12 +134,13 @@ chrome --headless=new --disable-gpu --virtual-time-budget=4000 \
 Electron's `setOverlayIcon` is out of reach here: the plugin runs in the DSH host process while the window that owns the taskbar button belongs to another one. Windows lets any process paint that overlay through `ITaskbarList3` given the HWND, so the host spawns `taskbar.ps1` and feeds it events over a pipe:
 
 ```
-host index.js ──stdin: add / tick / color / quit──▶ taskbar.ps1 ──ITaskbarList3──▶ taskbar button
+host index.js ──stdin: sync / tick / color / quit──▶ taskbar.ps1 ──ITaskbarList3──▶ taskbar button
 ```
 
-- The helper owns the count, draws the icon and watches the foreground window: `add` increments, `tick` clears when the window has just come back to the front
+- The host keeps the count and combines pending questions from browser pages. The helper receives the full state after a restart and redraws when the target window appears
+- On return to the foreground, the helper reports which completed turns it cleared. Later completions still count as unread
 - The icon is drawn with `System.Drawing`: 32×32 disc, white digits, `99` past 99
-- The colour follows `badgeColor`: passed in as `-BadgeColor` at startup, and the host re-reads the volatile reference every 800 ms and sends `color #rrggbb` when it changes, so a settings change needs no restart
+- The host passes in `badgeColor` at startup and checks for changes every 800 milliseconds
 - Subagent turns are not counted, matching the tab badge
 - The helper starts with `-ParentPid` and exits once that process is gone, leaving no orphan and no stale overlay
 

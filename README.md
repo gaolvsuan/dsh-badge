@@ -13,8 +13,8 @@
 - 标签页图标上出现角标，显示未读回合数（超过 99 显示 `99+`）
 - 标题变成 `(3) DeepSeek Harness`
 - 模型停下来提问时，角标换成琥珀色问号，标题变成 `(?) DeepSeek Harness`，回答后恢复计数
-- Windows 上任务栏按钮同样挂上数字角标或问号，窗口切回前台后清除
-- 回合结束播放提示音，三种音色可选，错误回合可另配低音提示
+- Windows 任务栏在窗口切回前台后清空未读数，待回答的问题继续显示问号
+- 回合结束播放提示音。同一次会话列表更新中的多个完成回合合并为一声，未读数仍逐个累加。错误回合可另配低音提示
 - 标签页重新可见约 1.2 秒后自动清零
 
 音效由 Web Audio 现场合成，插件不带任何音频文件；角标画在 canvas 上再替换 `<link rel="icon">`，站点原图标保留为底图。
@@ -84,7 +84,7 @@ dsh plugin --profile desktop add dsh-badge
 | `errorSound` | `false` | 回合失败时播放低音提示 |
 | `desktopBadge` | `true` | Windows 专用：是否在任务栏按钮上画数字角标 |
 | `desktopBadgeWindow` | `DeepSeek Harness` | 承载任务栏按钮的进程名 |
-| `desktopBadgeClearOnFocus` | `true` | 窗口切回前台时清除任务栏角标 |
+| `desktopBadgeClearOnFocus` | `true` | 窗口切回前台时清空任务栏未读数 |
 | `debugLog` | `''` | 填一个文件路径，插件每次加载时向该文件追加一行，用来区分「没挂载」和「浏览器没画出来」 |
 
 ## 设置页
@@ -97,6 +97,7 @@ dsh plugin --profile desktop add dsh-badge
 - **音量**：0–100% 滑杆
 - **最短回合时长**：数字输入，默认 1 秒
 - **开关**：提示音、任务栏角标、切回前台清零，各一个开/关
+- **定时静音**：输入 1–1440 分钟后点击「开始静音」。到期恢复提示音，也可以提前结束或重新计时。静音期间继续累加未读角标，试听也会暂停。静音时间保存在当前浏览器，同一部署的标签页共用。
 
 改完立刻生效，停手后自动写入 Host 设置文档，没有保存按钮。底部只显示「已自动保存」或「保存中…」，写入失败时出现「重试保存」。
 
@@ -133,12 +134,13 @@ chrome --headless=new --disable-gpu --virtual-time-budget=4000 \
 Electron 的 `setOverlayIcon` 在这里用不了：插件跑在 DSH 的宿主进程里，带任务栏按钮的窗口属于另一个进程。Windows 允许任何进程通过 `ITaskbarList3` 给指定 HWND 画覆盖图标，所以宿主侧会拉起 `taskbar.ps1`，用管道喂它事件：
 
 ```
-宿主 index.js ──stdin: add / tick / color / quit──▶ taskbar.ps1 ──ITaskbarList3──▶ 任务栏按钮
+宿主 index.js ──stdin: sync / tick / color / quit──▶ taskbar.ps1 ──ITaskbarList3──▶ 任务栏按钮
 ```
 
-- 助手自己维护计数、画图标、判断前台窗口，`add` 加一，`tick` 检查窗口是否刚切回前台并清除
+- 宿主保存回合计数和问号状态，按浏览器页面汇总待回答的问题。助手启动或重启后收到完整状态，目标窗口出现后即可补画
+- 助手检测窗口回到前台时，将清零前已显示的回合范围回报宿主。之后完成的回合会继续计入未读数
 - 图标用 `System.Drawing` 现画：32×32 圆底白字，超过 99 显示 `99`
-- 颜色跟随 `badgeColor`：启动时用 `-BadgeColor` 传进去，改设置时宿主每 800 毫秒读一次 volatile 引用，发现变了就发 `color #rrggbb` 让助手立刻重画，不需要重启
+- 宿主启动助手时传入 `badgeColor`，之后在 800 毫秒的检查周期内同步颜色变化
 - 子代理的回合不计入任务栏角标，和标签页保持一致
 - 助手带 `-ParentPid` 启动，父进程消失后自行退出并清掉角标，不留孤儿
 

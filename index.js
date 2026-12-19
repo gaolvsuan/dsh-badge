@@ -24,8 +24,7 @@ export const name = 'dsh-badge'
  *
  * Only `volatile()` fields reach the settings service: the Host serves a
  * namespace for this entry only while at least one field is volatile, and the
- * settings card binds to that namespace. The five fields the card edits are
- * volatile; the rest stay ordinary configuration.
+ * settings card binds to that namespace.
  */
 export const Config = Schema.object({
   enabled: Schema.boolean().default(true)
@@ -34,7 +33,7 @@ export const Config = Schema.object({
     .description('Draw the unread count on the tab icon (favicon).'),
   titlePrefix: Schema.boolean().default(true)
     .description('Prefix the document title with "(N) " while there are unread turns.'),
-  sound: Schema.boolean().default(true)
+  sound: Schema.boolean().default(true).volatile()
     .description('Play a chime when a turn finishes.'),
   soundPreset: Schema.string().default('chime').volatile()
     .description('Built-in tone: "chime" (two-note bell), "beep" (single square blip) or "rise" (three ascending notes).'),
@@ -44,7 +43,7 @@ export const Config = Schema.object({
     .description('Chime volume, 0 to 1.'),
   minTurnDurationMs: Schema.number().default(1000).volatile()
     .description('Ignore turns shorter than this, so quick replies stay silent.'),
-  clearOnFocus: Schema.boolean().default(true)
+  clearOnFocus: Schema.boolean().default(true).volatile()
     .description('Reset the unread count when the tab regains focus.'),
   errorSound: Schema.boolean().default(false)
     .description('Play a lower two-tone alert when a turn fails.'),
@@ -57,15 +56,12 @@ export const Config = Schema.object({
   desktopBadgeWindow: Schema.string().default('DeepSeek Harness')
     .description('Process name whose window carries the taskbar button.'),
   desktopBadgeClearOnFocus: Schema.boolean().default(true).volatile()
-    .description('Clear the taskbar badge when that window comes to the foreground.'),
+    .description('Clear the unread taskbar count when the window comes to the foreground.'),
   debugLog: Schema.string().default('')
     .description('Optional file path. When set, the host appends one line every time this plugin loads, which is how you tell a missing badge apart from a plugin that never mounted.'),
 })
 
 /* ------------------------------------------------------------------ taskbar */
-
-let helper = null
-let helperConfig = null
 
 // A helper that dies right after it starts — PowerShell blocked by policy, a
 // missing script — would otherwise be respawned by the next tick, twice a
@@ -73,12 +69,7 @@ let helperConfig = null
 const SPAWN_FAILURE_WINDOW_MS = 5000
 const SPAWN_FAILURE_LIMIT = 3
 const SPAWN_PARK_MS = 5 * 60 * 1000
-let spawnFailures = 0
-let spawnParkedUntil = 0
-// True while the helper has something on screen. The foreground beat is idle
-// the rest of the time, which is most of the time.
-let badgeVisible = false
-
+const BROWSER_ASK_EXPIRY_MS = 2 * 60 * 1000
 function helperScript() {
   return fileURLToPath(new URL('./taskbar.ps1', import.meta.url))
 }
@@ -129,158 +120,202 @@ function isChildAgent(agent) {
   }
 }
 
-function startHelper(config) {
-  const child = spawn(
-    'powershell.exe',
-    [
-      '-NoProfile',
-      '-NonInteractive',
-      '-ExecutionPolicy', 'Bypass',
-      '-File', helperScript(),
-      '-WindowMatch', config.desktopBadgeWindow || 'DeepSeek Harness',
-      '-BadgeColor', badgeColorOf(config),
-      '-ParentPid', String(process.pid),
-    ],
-    { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true },
-  )
+function createTaskbarWriter(config) {
+  let child = null
+  let stopping = null
+  let completed = 0
+  let acknowledged = 0
+  let asking = false
+  let sent = ''
+  let color
+  let scheduled = false
+  let disposed = false
+  let failures = 0
+  let parkedUntil = 0
 
-  try {
-    if (config.debugLog) {
-      appendFileSync(config.debugLog, `helper-spawn badgeColor=${badgeColorOf(config)} pid=${child.pid}\n`)
+  const enabled = () => readConfigValue(config, 'desktopBadge', true) !== false
+  const needed = () => completed > acknowledged || asking
+
+  function terminate(helper) {
+    try {
+      helper.kill()
+    } catch {
+      // The helper may have exited between a pipe failure and cleanup.
     }
-  } catch {
-    // Diagnostics must not break the helper.
   }
 
-  // Drain stdout: an unread pipe would eventually block the helper. With a
-  // debug log configured, keep the state lines — they are the only evidence
-  // that the overlay was actually painted.
-  child.stdout.on('data', (chunk) => {
-    // Any output means the helper got far enough to speak, so the failure
-    // streak from an earlier crash no longer applies.
-    spawnFailures = 0
+  function noteFailure(started) {
+    if (Date.now() - started > SPAWN_FAILURE_WINDOW_MS) {
+      failures = 0
+    } else if (++failures >= SPAWN_FAILURE_LIMIT) {
+      parkedUntil = Date.now() + SPAWN_PARK_MS
+      failures = 0
+    }
+  }
 
-    // The same lines tell the host whether anything is on screen, which is
-    // what decides if the foreground beat has any work to do at all.
-    const text = String(chunk)
-    if (text.includes('state=shown') || text.includes('state=asked')) badgeVisible = true
-    else if (text.includes('state=cleared') || text.includes('state=bye')) badgeVisible = false
+  function start() {
+    if (stopping || Date.now() < parkedUntil) return
+    const started = Date.now()
+    color = badgeColorOf(config)
+    let helper
+    try {
+      helper = spawn('powershell.exe', [
+        '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+        '-File', helperScript(),
+        '-WindowMatch', config.desktopBadgeWindow || 'DeepSeek Harness',
+        '-BadgeColor', color, '-ParentPid', String(process.pid),
+      ], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true })
+    } catch {
+      noteFailure(started)
+      return
+    }
 
+    child = helper
+    sent = ''
+    log(`helper-spawn badgeColor=${color} pid=${helper.pid}\n`)
+    let remaining = ''
+    helper.stdout.on('data', (chunk) => {
+      const text = String(chunk)
+      log(text)
+      if (child !== helper) return
+      const lines = (remaining + text).split('\n')
+      remaining = lines.pop()
+      for (const line of lines) {
+        const cleared = /^state=acknowledged through=(\d+)\s*$/.exec(line)
+        if (cleared) acknowledged = Math.max(acknowledged, Math.min(completed, Number(cleared[1])))
+        if (line.startsWith('state=error ')) sent = ''
+      }
+    })
+    const failed = () => {
+      if (child !== helper) return
+      child = null
+      noteFailure(started)
+    }
+    helper.on('error', failed)
+    helper.on('exit', () => {
+      if (stopping === helper) stopping = null
+      failed()
+    })
+    helper.on('close', () => {
+      if (stopping === helper) stopping = null
+    })
+    // A write may fail asynchronously after the child closes its pipe.
+    helper.stdin.on('error', () => {
+      if (child !== helper) return
+      failed()
+      terminate(helper)
+    })
+    helper.stdin.on('drain', flush)
+  }
+
+  function log(text) {
     if (!config.debugLog) return
     try {
       appendFileSync(config.debugLog, text)
     } catch {
-      // Diagnostics must not break the helper.
+      // Diagnostics must not interrupt notifications.
     }
-  })
-  child.on('error', () => {
-    if (helper === child) helper = null
-    noteHelperDeath(child)
-  })
-  child.on('exit', () => {
-    if (helper === child) helper = null
-    noteHelperDeath(child)
-  })
-
-  helperConfig = config
-  return child
-}
-
-// Counts only deaths that come soon after a spawn: a helper that lived for a
-// while and then stopped is normal, one that dies at once is a broken setup.
-function noteHelperDeath(child) {
-  const lived = Date.now() - (child.spawnedAt || 0)
-  if (lived > SPAWN_FAILURE_WINDOW_MS) {
-    spawnFailures = 0
-    return
   }
-  spawnFailures += 1
-  if (spawnFailures >= SPAWN_FAILURE_LIMIT) {
-    spawnParkedUntil = Date.now() + SPAWN_PARK_MS
-    spawnFailures = 0
-  }
-}
 
-function send(command) {
-  if (!helperConfig) return
-  if (Date.now() < spawnParkedUntil) return
-  if (!helper || helper.exitCode !== null) {
+  function write(command) {
+    const helper = child
+    if (!helper || helper.stdin.writableNeedDrain) return false
     try {
-      helper = startHelper(helperConfig)
-      helper.spawnedAt = Date.now()
+      helper.stdin.write(command + '\n')
+      return true
     } catch {
-      helper = null
-      spawnFailures += 1
-      if (spawnFailures >= SPAWN_FAILURE_LIMIT) {
-        spawnParkedUntil = Date.now() + SPAWN_PARK_MS
-        spawnFailures = 0
+      if (child === helper) {
+        child = null
+        noteFailure(Date.now())
+        terminate(helper)
       }
-      return
+      return false
     }
   }
-  try {
-    helper.stdin.write(command + '\n')
-  } catch {
-    helper = null
-  }
-}
 
-function stopHelper() {
-  const child = helper
-  helper = null
-  helperConfig = null
-  if (!child) return
-  try {
-    child.stdin.write('quit\n')
-  } catch {
-    // The helper may already be gone.
+  function flush() {
+    if (disposed || !enabled()) return
+    if (!child && needed()) start()
+    if (!child) return
+
+    const nextColor = badgeColorOf(config)
+    if (color !== nextColor && write('color ' + nextColor)) color = nextColor
+
+    // A replacement helper gets the full state. The two monotonic counts let
+    // a foreground clear acknowledge only the turns it had seen at that point.
+    const snapshot = `sync ${completed} ${acknowledged} ${asking ? 1 : 0}`
+    if (snapshot !== sent && write(snapshot)) sent = snapshot
   }
-  const timer = setTimeout(() => {
+
+  function schedule() {
+    if (scheduled || disposed) return
+    scheduled = true
+    queueMicrotask(() => {
+      scheduled = false
+      flush()
+    })
+  }
+
+  function stop() {
+    const helper = child
+    child = null
+    if (!helper) return
+    stopping = helper
+    const timer = setTimeout(() => terminate(helper), 1500)
+    timer.unref?.()
+    helper.once('exit', () => clearTimeout(timer))
+    helper.once('close', () => clearTimeout(timer))
+    // This also closes stdin if the helper exits before reading quit.
     try {
-      child.kill()
+      helper.stdin.end('quit\n')
     } catch {
-      // Nothing left to kill.
+      // The timeout reaps a helper whose stdin closed early.
     }
-  }, 1500)
-  if (typeof timer.unref === 'function') timer.unref()
+  }
+
+  return {
+    complete() {
+      if (disposed || !enabled()) return
+      completed += 1
+      schedule()
+    },
+    setAsking(next) {
+      if (asking === next) return
+      asking = next
+      schedule()
+    },
+    tick() {
+      if (!enabled()) {
+        acknowledged = completed
+        stop()
+        return
+      }
+      flush()
+      if (needed()) {
+        const clearOnFocus = readConfigValue(config, 'desktopBadgeClearOnFocus', true) !== false
+        write(clearOnFocus ? 'tick' : 'tick keep-count')
+      }
+    },
+    dispose() {
+      disposed = true
+      stop()
+    },
+  }
 }
 
 function watchTurnsForTaskbar(ctx, config) {
-  // The helper is spawned lazily on the first turn event, so the config has to
-  // be visible to send() before that happens.
-  helperConfig = config
-
-  // A settings write reloads this entry, so a live helper has to be told about
-  // the new colour instead of waiting for the next turn.
-  if (helper) {
-    try {
-      helper.stdin.write('color ' + badgeColorOf(config) + '\n')
-    } catch {
-      // A dead helper is replaced on the next send.
-    }
-  }
-
+  const taskbar = createTaskbarWriter(config)
   const startedAt = new Map()
-  const minDurationValue = Number(readConfigValue(config, 'minTurnDurationMs', 1000))
-  const minDuration = Number.isFinite(minDurationValue) ? minDurationValue : 1000
-
-  // Read on every use: the switch is volatile, so its reference carries the
-  // accepted value as soon as the settings page writes it.
-  const taskbarOn = () => readConfigValue(helperConfig || config, 'desktopBadge', true) !== false
 
   // Two sources can mean "the user is being asked something": an approval, which
   // the host sees as a session event pair, and anything the browser knows about
   // — a question card, for instance — which the host cannot see at all.
   const approvalSessions = new Set()
-  let browserAsking = false
-  let asking = false
+  const askingBrowsers = new Map()
+  let legacyBrowserAsking = false
 
   function publishAsking() {
-    const now = browserAsking || approvalSessions.size > 0
-    if (now === asking) return
-    asking = now
-    if (!taskbarOn()) return
-    send(now ? 'ask' : 'askoff')
+    taskbar.setAsking(legacyBrowserAsking || askingBrowsers.size > 0 || approvalSessions.size > 0)
   }
 
   ctx.on('session/event', (session, event) => {
@@ -323,7 +358,17 @@ function watchTurnsForTaskbar(ctx, config) {
             })
             req.on('end', () => {
               try {
-                browserAsking = JSON.parse(body).asking === true
+                const { asking, source } = JSON.parse(body)
+                if (typeof asking !== 'boolean') throw new Error('Expected a boolean')
+                if (source === undefined) {
+                  legacyBrowserAsking = asking
+                } else {
+                  if (typeof source !== 'string' || !/^[a-z0-9-]{1,64}$/.test(source)) {
+                    throw new Error('Invalid browser source')
+                  }
+                  if (asking) askingBrowsers.set(source, Date.now() + BROWSER_ASK_EXPIRY_MS)
+                  else askingBrowsers.delete(source)
+                }
               } catch {
                 res.writeHead(400)
                 res.end()
@@ -349,21 +394,17 @@ function watchTurnsForTaskbar(ctx, config) {
     if (isChildAgent(agent)) return
 
     if (status === 'running') {
-      startedAt.set(agent, Date.now())
+      if (!startedAt.has(agent)) startedAt.set(agent, Date.now())
       return
     }
     const started = startedAt.get(agent)
     startedAt.delete(agent)
+    // Failed turns also transition to idle. Count the terminal transition once.
     if (started == null) return
+    const duration = Number(readConfigValue(config, 'minTurnDurationMs', 1000))
+    const minDuration = Number.isFinite(duration) ? duration : 1000
     if (Date.now() - started < minDuration) return
-    if (!taskbarOn()) return
-    send('add')
-  })
-
-  ctx.on('agent/error', ({ agent } = {}) => {
-    if (isChildAgent(agent)) return
-    if (!taskbarOn()) return
-    send('add')
+    taskbar.complete()
   })
 
   ctx.on('agent/disposed', ({ agent }) => {
@@ -374,46 +415,23 @@ function watchTurnsForTaskbar(ctx, config) {
     if (sessionId && approvalSessions.delete(sessionId)) publishAsking()
   })
 
-  // Both switches are read live: a volatile reference reports the accepted
-  // value as soon as the settings page writes it, so turning the taskbar badge
-  // off stops the helper without waiting for a reload.
-  let lastColor = badgeColorOf(config)
-  let lastOn = taskbarOn()
-  const colourWatch = setInterval(() => {
-    const on = taskbarOn()
-    if (on !== lastOn) {
-      lastOn = on
-      if (on) helperConfig = config
-      else stopHelper()
-    }
-
-    const current = badgeColorOf(helperConfig || config)
-    if (current !== lastColor) {
-      lastColor = current
-      if (!helper) return
-      try {
-        helper.stdin.write('color ' + current + '\n')
-      } catch {
-        helper = null
-      }
-    }
-  }, 2000)
-  if (typeof colourWatch.unref === 'function') colourWatch.unref()
-  ctx.effect(() => () => clearInterval(colourWatch))
-
-  // The foreground beat only runs while something is actually on screen: the
-  // helper reports every state change, and an empty badge has nothing to clear.
   const tick = setInterval(() => {
-    if (!badgeVisible) return
-    if (readConfigValue(helperConfig || config, 'desktopBadgeClearOnFocus', true) === false) return
-    send('tick')
+    if (askingBrowsers.size > 0) {
+      const now = Date.now()
+      for (const [source, expiry] of askingBrowsers) {
+        if (expiry <= now) askingBrowsers.delete(source)
+      }
+      publishAsking()
+    }
+    taskbar.tick()
   }, 800)
-  if (typeof tick.unref === 'function') tick.unref()
-  ctx.effect(() => () => clearInterval(tick))
+  tick.unref?.()
+  ctx.effect(() => () => {
+    clearInterval(tick)
+    taskbar.dispose()
+  })
 
   watchBrowserAsking(ctx)
-
-  ctx.effect(() => () => stopHelper())
 }
 
 /* -------------------------------------------------------------------- apply */
